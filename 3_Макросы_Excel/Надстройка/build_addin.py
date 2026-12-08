@@ -25,6 +25,22 @@ RIBBON = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
   <ribbon>
     <tabs>
       <tab id="sxTabOdn" label="Однолинейка">
+        <group id="sxWork0" label="Проектирование">
+          <button id="sxStart" label="Начать работу" size="large" imageMso="Help" onAction="SX_OnAction" supertip="Порядок действий и переходы по листам"/>
+          <button id="sxFollowLine" label="К линии" imageMso="HyperlinkInsert" onAction="SX_OnAction" supertip="Перейти из схемы к исходным данным этой линии и обратно"/>
+          <button id="sxAddContact" label="Доп. контакт" imageMso="TableInsert" onAction="SX_OnAction" supertip="НО, НЗ или переключающий контакт к выбранному автомату или дифавтомату"/>
+          <button id="sxCheckPanel" label="Проверить щит" imageMso="AcceptInvitation" onAction="SX_OnAction" supertip="Показать замечания по строкам"/>
+          <button id="sxKNXChannels" label="Каналы KNX" imageMso="TableInsert" onAction="SX_OnAction" supertip="Занятые, резервные и свободные каналы"/>
+          <button id="sxAddNode" label="Узел по строкам" imageMso="GroupObjects" onAction="SX_OnAction" supertip="Объединить выбранные линии под одним аппаратом"/>
+          <button id="sxBalancePhases" label="Баланс фаз" imageMso="Refresh" onAction="SX_OnAction" supertip="Посмотреть переносы групп перед применением"/>
+          <button id="sxReplaceDevices" label="Заменить аппараты" imageMso="ReplaceDialog" onAction="SX_OnAction" supertip="Проверить список замен"/>
+          <button id="sxComparePanels" label="Сравнить редакции" imageMso="FileOpen" onAction="SX_OnAction" supertip="Изменения выбранного щита между книгами"/>
+        </group>
+        <group id="sxWork1" label="Выпуск">
+          <button id="sxUpdateSet" label="Обновить комплект" size="large" imageMso="RefreshAll" onAction="SX_OnAction" supertip="Обновить активный DWG и привязанный КЖ"/>
+          <button id="sxSummary" label="Сводная" imageMso="TableInsert" onAction="SX_OnAction" supertip="Собрать спецификации нескольких книг"/>
+          <button id="sxSetPDF" label="Комплект PDF" imageMso="FilePrint" onAction="SX_OnAction" supertip="Печать листов общего DWG и КЖ по порядку"/>
+        </group>
         <group id="sxGrpSpec" label="Спецификация">
           <button id="sxSpec" label="Обновить спецификацию" size="large" imageMso="TableInsert" onAction="SX_OnAction"
                   screentip="«Спецификация_авто» → «Спецификация», изменения подсвечиваются против принятой ревизии"/>
@@ -156,8 +172,8 @@ def build(out=DEFAULT_OUT):
     out = os.path.abspath(out)
     tmpdir = tempfile.mkdtemp()
     own = []                                     # свои модули (UTF-8) -> cp1251 + номера строк
-    for name in ("SX_Ribbon.bas", "SX_KJ.bas", "SX_Catalog.bas"):
-        with open(os.path.join(HERE, name), encoding="utf-8") as f:
+    for name in ("SX_Ribbon.bas", "SX_KJ.bas", "SX_Catalog.bas", "SX_Design.bas", "SX_Release.bas"):
+        with open(os.path.join(HERE, name), encoding="utf-8-sig") as f:
             txt = f.read().replace("\r\n", "\n").replace("\n", "\r\n")
         own.append(os.path.join(tmpdir, name))
         with open(own[-1], "w", encoding="cp1251", newline="") as f:

@@ -1,10 +1,10 @@
-;;; SX_Panel v2.11 — внутренняя компоновка электрощита из Excel.
-;;; CPDRAW / CPUPDATE / CPEDIT / CPDELETE / CPEXPLODE. Самостоятельный LISP, SX_Schema не нужен.
+;;; SX_Panel v2.12 — внутренняя компоновка электрощита из Excel.
+;;; CPDRAW / CPUPDATE / CPEDIT / CPCHECK / CPUPDATEALL / CPDELETE / CPEXPLODE. Самостоятельный LISP, SX_Schema не нужен.
 ;;; Модульные аппараты и клеммы из пользовательской базы. v2.0: ввод первым, фазы L1-L2-L3 под гребёнки,
 ;;; кросс-модули L/N и N/PE, монтажные провода, DIN-рейки и корпус DKC (SX_Корпуса.csv).
 ;;; Excel: читается «Однолинейка» и «Каталог»; пишется только лист «Сборка_щита». Слои CP_*.
 (vl-load-com)
-(setq cp:version "2.11" cp:app "SX_PANEL" cp:partsapp "SX_PANEL_PARTS")
+(setq cp:version "2.12" cp:app "SX_PANEL" cp:partsapp "SX_PANEL_PARTS")
 
 ;;; Unicode / CP1251: строки работают и при LISPSYS=0.
 (defun cp:cp (c)
@@ -45,19 +45,22 @@
   (setq cp:wb nil cp:xl nil cp:opened nil cp:created nil))
 (defun cp:open-book (path ro / wbs w vis)
   (cp:close-book)
-  (setq cp:xl (vl-catch-all-apply 'vlax-get-object '("Excel.Application")))
+  (if (not cp:quiet) (setq cp:xl (vl-catch-all-apply 'vlax-get-object '("Excel.Application"))))
   ;; v2.02: скрытый Excel скриптов (update_book, patch_*) не берём — он закрывается в любой момент (RPC недоступен).
   (if (and cp:xl (not (vl-catch-all-error-p cp:xl))
            (or (vl-catch-all-error-p (setq vis (vl-catch-all-apply 'vlax-get-property (list cp:xl 'Visible))))
                (/= (cp:v vis) :vlax-true)))
     (progn (cp:rel cp:xl) (setq cp:xl nil)))
   (if (or (null cp:xl) (vl-catch-all-error-p cp:xl)) (setq cp:xl (vlax-create-object "Excel.Application") cp:created T))
+  (if (and cp:quiet cp:created) (vlax-put-property cp:xl 'DisplayAlerts :vlax-false))
   (setq wbs (vlax-get-property cp:xl 'Workbooks))
   (vlax-for w wbs
     (if (and (null cp:wb) (= (strcase path) (strcase (vlax-get-property w 'FullName))))
       (setq cp:wb w) (cp:rel w)))
   (if (null cp:wb)
-    (setq cp:wb (vlax-invoke-method wbs 'Open path :vlax-false (if ro :vlax-true :vlax-false)) cp:opened T))
+    (setq cp:wb (if cp:quiet
+                  (vlax-invoke-method wbs 'Open path 0 :vlax-true 5 "" "" :vlax-true)
+                  (vlax-invoke-method wbs 'Open path :vlax-false (if ro :vlax-true :vlax-false))) cp:opened T))
   (cp:rel wbs)
   cp:wb)
 (defun cp:range (sheet addr / shs sh rg vals)
@@ -72,10 +75,11 @@
   (mapcar '(lambda (r) (mapcar 'cp:v r)) vals))
 (defun cp:read-book (path /)
   (cp:open-book path T)
-  (setq cp:rows (cp:range (cp:ru '(1054 1076 1085 1086 1083 1080 1085 1077 1081 1082 1072)) "A3:BY1000")
+  (setq cp:rows (cp:range (cp:ru '(1054 1076 1085 1086 1083 1080 1085 1077 1081 1082 1072)) "A3:CI1000")
         cp:catalog (cp:range (cp:ru '(1050 1072 1090 1072 1083 1086 1075)) "A4:Q1000") cp:panels nil)
   (foreach r cp:rows (if (and (car r) (not (member (cp:s (car r)) cp:panels))) (setq cp:panels (append cp:panels (list (cp:s (car r)))))))
   (cp:read-asm)
+  (cp:read-aux)
   (cp:close-book))
 
 ;;; Аппарат: (id, ключ, модель, ширина DIN, высота, тип, строка, блок, масштаб, угол).
@@ -211,14 +215,120 @@
                      counts (list (1+ (car counts)) (1+ (cadr counts)) (1+ (caddr counts)) (nth 3 counts)))))
         (if (member poles '("2P" "4P" "1P+N")) (setq counts (list (car counts) (cadr counts) (caddr counts) (1+ (nth 3 counts))))))))
   (setq cp:devices (append (cp:cross-devices counts) (if (cp:g 'npe) (cp:npe-devices)) cp:devices)))
-(defun cp:collect (panel / selected following r next peer idx cat qid mid model n typ txt id seenq seenm seenxt k counts parts input place prev-place cable prev-cable)
-  (setq cp:devices nil cp:terminals nil cp:terminalgroups nil selected nil idx 3 counts nil cp:info nil)
+;;; «Доп_контакты», A:H. Присоединяем к началу группы по щиту, месту и указанной линии.
+;;; Запись: тип, обозначение, выводы, артикул, ширина в мм. Габариты автомата не меняются.
+(defun cp:read-aux ( / sheet)
+  (setq cp:aux-data nil)
+  (if (setq sheet (cp:sheet-soft (cp:ru '(1044 1086 1087 95 1082 1086 1085 1090 1072 1082 1090 1099))))
+    (progn
+      (setq cp:aux-data (cp:sheet-values sheet "A2:H1000"))
+      (cp:rel sheet)
+      (if (not cp:aux-data) (cp:fail (cp:ru '(1053 1077 32 1091 1076 1072 1083 1086 1089 1100 32 1087 1088 1086 1095 1080 1090 1072 1090 1100 32 1083 1080 1089 1090 32 1044 1086 1087 95 1082 1086 1085 1090 1072 1082 1090 1099 46)))))))
+(defun cp:aux-kind (text / name)
+  (setq name (cp:norm text))
+  (cond ((member name (list "NO" (cp:ru '(1053 1054)))) (cp:ru '(1053 1054)))
+        ((member name (list "NC" (cp:ru '(1053 1047)))) (cp:ru '(1053 1047)))
+        ((member name (list "CO" "SPDT" (cp:ru '(1055 1045 1056 1045 1050 1051 1070 1063 1040 1070 1065 1048 1049)) (cp:ru '(1055 1045 1056 1045 1050 1048 1044 1053 1054 1049)))) (cp:ru '(1055 1077 1088 1077 1082 1083 1102 1095 1072 1102 1097 1080 1081)))))
+(defun cp:aux-width (d / value)
+  (if (numberp (setq value (cp:inf (car d) 'aux-width))) value 0.0))
+(defun cp:span (d pitch) (+ (* (nth 3 d) pitch) (cp:aux-width d)))
+(defun cp:bind-aux (panel selected / aux idx place kind name pins art width line rec row id old msg note)
+  (setq cp:aux-warnings nil idx 1)
+  (foreach aux cp:aux-data
+    (setq idx (1+ idx))
+    (if (= (cp:norm (car aux)) (cp:norm panel))
+      (progn
+        (setq place (cadr aux) kind (cp:aux-kind (nth 2 aux))
+              name (vl-string-trim " " (cp:s (nth 3 aux))) pins (cp:s (nth 4 aux))
+              art (cp:s (nth 5 aux)) width (nth 6 aux) line (cp:norm (nth 7 aux))
+              msg (strcat (cp:ru '(1044 1086 1087 95 1082 1086 1085 1090 1072 1082 1090 1099 44 32 1089 1090 1088 1086 1082 1072 32)) (itoa idx) ". ") note nil)
+        (if (not (numberp place)) (setq place (cp:num (cp:s place))))
+        (setq rec (if (and place (> place 0) (= place (fix place)))
+                    (vl-some '(lambda (pair) (if (= (cp:at (car pair) 2) place) pair)) selected)))
+        (cond
+          ((or (not rec) (= (cp:norm (cp:at (setq row (car rec)) 5)) "")
+               (cp:input-row-p row) (wcmatch (cp:norm (cp:at row 8)) "QS*")
+               (not (assoc (setq id (cp:s (cp:at row 36))) cp:devices))
+               (/= (nth 5 (assoc id cp:devices)) "QF"))
+           (setq note (cp:ru '(1055 1088 1086 1074 1077 1088 1100 1090 1077 32 1084 1077 1089 1090 1086 32 66 46 32 1053 1077 1090 32 1085 1072 1095 1072 1083 1072 32 1075 1088 1091 1087 1087 1099 32 1072 1074 1090 1086 1084 1072 1090 1072 46))))
+          ((and (/= line "") (/= line (cp:norm (cp:at row 18))))
+           (setq note (cp:ru '(1051 1080 1085 1080 1103 32 1074 32 72 32 1086 1090 1083 1080 1095 1072 1077 1090 1089 1103 32 1086 1090 32 82 46 32 1055 1088 1080 1074 1103 1079 1082 1072 32 1087 1088 1086 1087 1091 1097 1077 1085 1072 46))))
+          ((not kind) (setq note (cp:ru '(1055 1088 1086 1074 1077 1088 1100 1090 1077 32 1090 1080 1087 32 1074 32 67 46))))
+          (t
+            (setq old (cp:inf id 'aux))
+            (if (= name "") (setq name (strcat id "." (itoa (1+ (length old))))))
+            (if (not (numberp width)) (setq width (cp:num (cp:s width))))
+            (if (or (not width) (<= width 0))
+              (setq width nil note (strcat name (cp:ru '(32 8212 32 1091 1082 1072 1078 1080 1090 1077 32 1096 1080 1088 1080 1085 1091 32 1074 32 71 46)))))
+            (cp:inf-put id 'aux (append old (list (list kind name pins art width))))
+            (if width (cp:inf-put id 'aux-width (+ width (cp:aux-width (list id)))))))
+        (if note (setq cp:aux-warnings (cons (strcat msg note) cp:aux-warnings))))))
+  (setq cp:aux-warnings (reverse cp:aux-warnings))
+  (cp:put 'aux-warnings cp:aux-warnings))
+;;; Те же обозначения, что у sx:heat-model. L используется при пустом AI.
+(defun cp:heat-model (model / name)
+  (setq name (vl-list->string (vl-remove-if '(lambda (c) (member c '(9 32 45 95))) (vl-string->list (strcase (cp:s model))))))
+  (wcmatch name "*ZCL8H230*,*ZCL6H230*,*ZCL8HT230*,*ZCL6HT230*,*HEATINGBOX*"))
+(defun cp:heat-index (selected / rec row mid model feed prev)
+  ;; Продолжение модуля может находиться на другом листе. Один вход даже при первом резервном канале.
+  (foreach rec selected
+    (setq row (car rec) mid (cp:s (cp:at row 34)) model (cp:s (cp:at row 35)))
+    (if (= model "") (setq model (cp:s (cp:at row 12))))
+    (if (and (/= mid "") (not (cp:inf mid 'heat-model)) (cp:heat-model model))
+      (cp:inf-put mid 'heat-model model)))
+  (if (and (cp:g 'control) (cp:g 'wiring))
+    (foreach rec selected
+      (setq row (car rec) mid (cp:s (cp:at row 34)))
+      (if (and (cp:inf mid 'heat-model) (cp:at row 15) (/= (cp:s (cp:at row 59)) "="))
+        (progn
+          (setq feed (cp:s (cp:at row 36)) prev (cp:inf mid 'heat-feed))
+          (if (= feed "") (setq feed (cp:s (cp:at row 33))))
+          (cond ((= feed "") nil)
+                ((and prev (/= feed prev))
+                 (cp:fail (strcat "HeatingBOX " mid (cp:ru '(32 8212 32 1076 1083 1103 32 1086 1076 1085 1086 1075 1086 32 1074 1093 1086 1076 1072 32 1079 1072 1076 1072 1085 1099 32 1088 1072 1079 1085 1099 1077 32 1072 1074 1090 1086 1084 1072 1090 1099 46 32 1055 1088 1086 1074 1077 1088 1100 1090 1077 32 1075 1088 1091 1087 1087 1091 46)))))
+                ((not prev)
+                 (cp:inf-put mid 'heat-feed feed)
+                 (cp:inf-put mid 'heat-phase (cp:norm (cp:at row 22)))
+                 (cp:inf-put feed 'heat-inputs (append (cp:inf feed 'heat-inputs) (list mid))))))))))
+(defun cp:heat-phase (mid phs / phase)
+  (setq phase (cp:inf mid 'heat-phase))
+  (cond ((= (length phs) 1) (car phs))
+        ((member phase phs) phase)
+        (t (cp:fail (strcat "HeatingBOX " mid (cp:ru '(32 8212 32 1091 1090 1086 1095 1085 1080 1090 1077 32 1092 1072 1079 1091 32 1087 1080 1090 1072 1085 1080 1103 32 1084 1086 1076 1091 1083 1103 46)))))))
+;;; По порядку мест. Уже подписанные клеммы резервируют номер до прохода по пустым P.
+;;; Подмена в копии строки нужна и для поиска второй клеммы SH.
+(defun cp:number-xt (rows / taken num rec row txt result prefix)
+  (setq num (if (numberp (cp:g 'xtstart)) (fix (cp:g 'xtstart)) 1) cp:auto-xt nil)
+  (foreach rec rows
+    (if (/= (setq txt (cp:norm (cp:at (car rec) 16))) "") (setq taken (cons txt taken))))
+  (foreach rec rows
+    (setq row (car rec))
+    (if (and (= (cp:at row 51) 1) (= (cp:norm (cp:at row 16)) ""))
+      (progn
+        (while (member (setq txt (strcat "XT" (itoa num))) taken) (setq num (1+ num)))
+        (setq cp:auto-xt (cons (list (cp:at row 2) txt) cp:auto-xt) num (1+ num) prefix nil)
+        (repeat 15 (setq prefix (cons (car row) prefix) row (cdr row)))
+        (setq rec (cons (append (reverse prefix) (cons txt (cdr row))) (cdr rec)))))
+    (setq result (cons rec result)))
+  (setq cp:auto-xt (reverse cp:auto-xt))
+  (reverse result))
+;;; Для АПС две жилы внешнего контакта приходят на отдельные клеммы, как в SXDRAW.
+(defun cp:kma-pair (id / tag model items pin)
+  (setq tag (strcat "XT-" id) model "VPR-2.5-GY")
+  (foreach pin '(":1" ":2")
+    (setq items (cons (list (strcat tag pin) (strcat "XT|" model) model nil nil "XT" 0) items)))
+  (cp:inf-put id 'xt-control tag)
+  (cp:inf-put tag 'control T)
+  (setq cp:terminalgroups (append cp:terminalgroups (list (list tag (reverse items) 2.5)))))
+(defun cp:collect (panel / selected following r next peer idx cat qid mid model n typ txt id seenq seenm seenxt k counts parts input place prev-place cable prev-cable feeder rec group p prev-xt)
+  (setq cp:devices nil cp:terminals nil cp:terminalgroups nil selected nil idx 3 counts nil cp:info nil cp:npe-counts nil cp:npe-banks nil cp:npe-ways nil)
   (foreach r cp:rows
     (if (and (= (cp:s (car r)) panel) (numberp (cp:at r 2)) (= (cp:at r 56) 1))
       (setq selected (cons (list r idx) selected)))
     (setq idx (1+ idx)))
   (setq selected (vl-sort selected '(lambda (a b) (< (cp:at (car a) 2) (cp:at (car b) 2))))
-        following (cdr selected))
+        selected (cp:number-xt selected) following (cdr selected))
+  (cp:heat-index selected)
   (foreach rec selected
     (setq r (car rec) idx (cadr rec) input (cp:input-row-p r) qid (cp:s (cp:at r 36)))
     (if (and input (/= (cp:s (cp:at r 7)) "")) (setq qid (cp:s (cp:at r 7))))
@@ -237,19 +347,26 @@
             (progn
               (setq n (1+ (if (assoc typ counts) (cdr (assoc typ counts)) 0)))
               (if (assoc typ counts) (setq counts (subst (cons typ n) (assoc typ counts) counts)) (setq counts (cons (cons typ n) counts)))
-              (setq id (strcat typ (itoa n)) cat (cp:model-catalog txt))
+              (setq id (strcat typ (itoa n)))
+              (if (= typ "KMA")
+                (progn
+                  (if (/= (cp:s (cp:at r 83)) "") (setq id (cp:s (cp:at r 83))))
+                  (if (/= (cp:s (cp:at r 86)) "") (setq txt (cp:s (cp:at r 86))))
+                  (if (and (cp:g 'control) (cp:g 'wiring)) (cp:kma-pair id))))
+              (setq cat (cp:model-catalog txt))
               (cp:add-device id txt cat typ idx)
               (cp:inf-put id 'parent qid)))
           (setq k (1+ k)))))
-    (setq mid (cp:s (cp:at r 34)) model (cp:s (cp:at r 35)))
+    (setq mid (cp:s (cp:at r 34)) model (cond ((cp:inf mid 'heat-model)) (t (cp:s (cp:at r 35)))))
     (if (and (/= mid "") (/= model "") (not (member mid seenm)))
       (progn (setq seenm (cons mid seenm)) (cp:add-device mid model (cp:model-catalog model) "MODULE" idx)))
-    (setq txt (cp:s (cp:at r 16)) place (cp:at r 2) cable nil)
+    (setq txt (vl-string-trim " " (cp:s (cp:at r 16))) place (cp:at r 2) cable nil
+          feeder (if (= qid "") (cp:s (cp:at r 33)) qid))
     (if (and (= (cp:at r 51) 1) (/= txt ""))
       (progn
         (setq cable (cp:s (cp:at r 17)))
-        ;; N = «+» или «к»: клемма в общем кабеле, Q заполнен у первого места.
-        (if (and (= cable "") (member (cp:at r 59) '("+" "K"))
+        ;; N = «+», «=» или «к»: клемма в общем кабеле, Q заполнен у первого места.
+        (if (and (= cable "") (member (cp:at r 59) '("+" "K" "="))
                  prev-cable (= place (1+ prev-place)))
           (setq cable prev-cable))
         (if (not (member txt seenxt))
@@ -261,9 +378,18 @@
                 (cp:inf-put txt 'xt-pair peer)
                 (cp:inf-put peer 'xt-pair txt)))
             (cp:terminal-set txt r cable)
-            (if (/= qid "") (cp:inf-put qid 'tids (append (cp:inf qid 'tids) (list txt))))))))
-    (setq prev-place place prev-cable cable following (cdr following)))
+            (if (/= feeder "")
+              (progn
+                (cp:inf-put txt 'feeder feeder)
+                (cp:inf-put feeder 'tids (append (cp:inf feeder 'tids) (list txt)))))
+            (if (and (= (cp:s (cp:at r 59)) "=") prev-xt prev-place (= place (1+ prev-place))
+                     (= feeder (cp:inf prev-xt 'feeder)))
+              (cp:inf-put txt 'jumper prev-xt))
+            (if (and (/= mid "") (cp:at r 15) (/= (cp:s (cp:at r 59)) "="))
+              (progn (cp:inf-put txt 'module mid) (cp:inf-put txt 'channel (cp:at r 15))))))))
+    (setq prev-place place prev-cable cable prev-xt (if cable txt) following (cdr following)))
   (foreach group cp:terminalgroups (setq cp:terminals (append cp:terminals (cadr group))))
+  (cp:bind-aux panel selected)
   (if cp:devices (cp:cross-add))
   cp:devices)
 (defun cp:apply-sizes ( / mapping metrics name scale rot)
@@ -283,19 +409,19 @@
 (defun cp:pack (devices capacity pitch / row x placed bad d width rest fit)
   (foreach d devices
     (cond ((not (numberp (nth 3 d))) (setq bad (strcat (cp:ru '(1053 1077 32 1079 1072 1076 1072 1085 1072 32 1096 1080 1088 1080 1085 1072 58 32)) (car d))))
-          ((> (* (nth 3 d) pitch) (+ capacity 0.001)) (setq bad (strcat (cp:ru '(1040 1087 1087 1072 1088 1072 1090 32 1096 1080 1088 1077 32 1076 1086 1089 1090 1091 1087 1085 1086 1075 1086 32 1084 1077 1089 1090 1072 32 1085 1072 32 1088 1077 1081 1082 1077 58 32)) (car d))))))
+          ((> (cp:span d pitch) (+ capacity 0.001)) (setq bad (strcat (cp:ru '(1040 1087 1087 1072 1088 1072 1090 32 1096 1080 1088 1077 32 1076 1086 1089 1090 1091 1087 1085 1086 1075 1086 32 1084 1077 1089 1090 1072 32 1085 1072 32 1088 1077 1081 1082 1077 58 32)) (car d))))))
   (if bad (list nil 0 bad)
     (progn
       (setq row 0 x 0.0 rest devices)
       (while rest
-        (setq d (car rest) width (* (nth 3 d) pitch))
+        (setq d (car rest) width (cp:span d pitch))
         (cond ((<= (+ x width) (+ capacity 0.001))
                (setq placed (cons (list d row x) placed) x (+ x width) rest (cdr rest)))
               ((and (cp:g 'dense)
-                    (setq fit (vl-some '(lambda (e) (if (and (<= (+ x (* (nth 3 e) pitch)) (+ capacity 0.001))
+                    (setq fit (vl-some '(lambda (e) (if (and (<= (+ x (cp:span e pitch)) (+ capacity 0.001))
                                                              ;; с гребёнками не рвать круг фаз
                                                              (not (and (cp:g 'comb) (cp:comb-class e)))) e)) (cdr rest))))
-               (setq placed (cons (list fit row x) placed) x (+ x (* (nth 3 fit) pitch)) rest (cp:remove-first fit rest)))
+               (setq placed (cons (list fit row x) placed) x (+ x (cp:span fit pitch)) rest (cp:remove-first fit rest)))
               (t (setq row (1+ row) x 0.0))))
       (list (reverse placed) (if devices (1+ row) 0) nil))))
 (defun cp:endcap (group / model tokens)
@@ -350,8 +476,9 @@
             remaining (cdr remaining)))
     (setq cap (cp:endcap group)
           groupwidth (apply '+ (mapcar '(lambda (d) (nth 3 d)) (cadr group))))
-    (if (> (+ groupwidth (if cap (nth 3 cap) 0.0)) cp:railw) (setq cp:problem (strcat (cp:ru '(1053 1072 1073 1086 1088 32 1082 1083 1077 1084 1084 32)) (car group) (cp:ru '(32 1089 32 1079 1072 1075 1083 1091 1096 1082 1086 1081 32 1096 1080 1088 1077 32 1088 1103 1076 1072 46)))))
-    (if (> (+ xtx groupwidth (if cap (nth 3 cap) 0.0)) cp:railw)
+    (if (> (+ groupwidth (if cap (nth 3 cap) 0.0)) (+ usable 0.001))
+      (setq cp:problem (strcat (cp:ru '(1050 1083 1077 1084 1084 1099 32)) (car group) (cp:ru '(32 1089 32 1079 1072 1075 1083 1091 1096 1082 1086 1081 32 1085 1077 32 1074 1093 1086 1076 1103 1090 32 1085 1072 32 1088 1077 1081 1082 1091 32 1089 32 1079 1072 1076 1072 1085 1085 1099 1084 32 1088 1077 1079 1077 1088 1074 1086 1084 46)))))
+    (if (> (+ xtx groupwidth (if cap (nth 3 cap) 0.0)) (+ usable 0.001))
       (progn
         (if (and (not closed) lastcap)
           (setq cp:xtpositions (append cp:xtpositions (list (list lastcap xtrow xtx))) cp:caps (cons lastcap cp:caps)))
@@ -372,11 +499,60 @@
         cp:rowtop (+ (/ maxh 2.0) (* (1- cp:totalrows) cp:rowpitch)))
   (cp:put 'w cp:railw)
   (cp:put 'h (+ maxh (* (1- cp:totalrows) cp:rowpitch)))
-  (setq cp:stage 'posmap) (if (null cp:problem) (cp:posmap))
+  (setq cp:stage 'posmap cp:bars nil cp:bar-height 0.0 cp:wire-ctrl 0 cp:wire-est 0 cp:case-note nil)
+  (if (null cp:problem) (progn (cp:rail-stats) (cp:posmap) (cp:bus-plan)))
   (setq cp:stage 'wires) (if (and (null cp:problem) (cp:g 'wiring)) (cp:wires))
   (setq cp:stage 'case cp:case (if (null cp:problem) (cp:case-pick)))
+  (if (null cp:problem)
+    (progn
+      (cp:put 'rail-case (if cp:case (nth 1 cp:case) "-"))
+      (cp:put 'rail-note cp:case-note)
+      (cp:put 'auto-xt cp:auto-xt)))
   (setq cp:stage 'bom) (if (and (null cp:problem) (cp:g 'wiring)) (cp:bom))
   (null cp:problem))
+
+;;; Остаток по физическим габаритам, включая крышки. Отдельно — целые места сверх резерва.
+(defun cp:rail-stats ( / idx rows xt used height prev free pitch pos dev available)
+  (setq idx 0 pitch (cp:g 'pitch))
+  (repeat cp:totalrows
+    (setq xt (>= idx cp:devrows) used 0.0 height 0.0)
+    (foreach pos (if xt cp:xtpositions cp:positions)
+      (if (= (cadr pos) (if xt (- idx cp:devrows) idx))
+        (setq dev (car pos) used (max used (+ (caddr pos) (if xt (nth 3 dev) (cp:span dev pitch))))
+              height (max height (nth 4 dev)))))
+    (setq free (- cp:railw used) available (- free (* cp:railw (/ (cp:g 'reserve) 100.0))))
+    (cond ((< available -0.001)
+           (setq cp:problem (strcat "DIN " (itoa (1+ idx)) (cp:ru '(32 8212 32 1085 1077 32 1093 1074 1072 1090 1072 1077 1090 32 1084 1077 1089 1090 1072 32 1089 32 1091 1095 1105 1090 1086 1084 32 1088 1077 1079 1077 1088 1074 1072 46)))))
+          ((and prev (> height 0) (> prev 0) (> (+ prev height) (+ 0.001 (* 2 cp:rowpitch))))
+           (setq cp:problem (strcat "DIN " (itoa idx) "/" (itoa (1+ idx)) (cp:ru '(32 8212 32 1091 1074 1077 1083 1080 1095 1100 1090 1077 32 1096 1072 1075 32 1088 1077 1077 1082 46 32 1040 1087 1087 1072 1088 1072 1090 1099 32 1087 1077 1088 1077 1082 1088 1099 1074 1072 1102 1090 1089 1103 46))))))
+    (setq rows (cons (list (1+ idx) (if xt "XT" "DIN") used free (/ (* 100.0 free) cp:railw)
+                           (max 0 (fix (/ (+ available 0.001) pitch)))) rows)
+          prev height idx (1+ idx)))
+  (cp:put 'rail-data (reverse rows)))
+(defun cp:rail-line (r)
+  (strcat (itoa (car r)) "  " (cadr r) "    " (rtos (nth 2 r) 2 1) " / " (rtos (nth 3 r) 2 1)
+          (cp:ru '(32 1084 1084 32 32 32 32)) (rtos (nth 4 r) 2 1) "%    +" (itoa (nth 5 r)) (cp:ru '(32 1084 1086 1076 46))))
+(defun cp:rail-title ()
+  (strcat (cp:ru '(1047 1072 1085 1103 1090 1086 32 47 32 1089 1074 1086 1073 1086 1076 1085 1086 46 32 1044 1086 1087 46 32 1084 1077 1089 1090 1072 32 1087 1088 1080 32 1088 1077 1079 1077 1088 1074 1077 32)) (rtos (cp:g 'reserve) 2 1) "%"))
+(defun cp:report ( / msg full row)
+  (if (cp:g 'rail-data)
+    (progn
+      (setq msg (strcat (cp:g 'panel) (cp:ru '(32 32 32 1050 1086 1088 1087 1091 1089 32)) (cp:s (cp:g 'rail-case))
+                        (if (cp:g 'rail-note) (strcat "\n" (cp:g 'rail-note)) "")
+                        "\n" (cp:rail-title)) full msg)
+      (foreach row (cp:g 'rail-data)
+        (setq full (strcat full "\n" (cp:rail-line row)))
+        (if (<= (car row) 12) (setq msg full)))
+      (if (> (length (cp:g 'rail-data)) 12) (setq msg (strcat msg "\n" (cp:ru '(1042 1089 1077 32 1088 1103 1076 1099 32 1087 1086 1082 1072 1079 1072 1085 1099 32 1074 32 1082 1086 1084 1072 1085 1076 1085 1086 1081 32 1089 1090 1088 1086 1082 1077 32 40 70 50 41 46)))))
+      (foreach row (cp:g 'auto-xt)
+        (setq full (strcat full "\n" (cp:ru '(1052 1077 1089 1090 1086 32)) (rtos (car row) 2 0) " -> " (cadr row))))
+      (foreach row (cp:g 'aux-warnings) (setq full (strcat full "\n" row)))
+      (princ (strcat "\n" full))
+      (alert (strcat msg "\n" (cp:ru '(1040 1074 1090 1086 1085 1091 1084 1077 1088 1072 1094 1080 1103 32 88 84 44 32 1096 1090 46 32)) (itoa (length (cp:g 'auto-xt))) "\n" (cp:ru '(1044 1072 1085 1085 1099 1077 32 1087 1086 1089 1083 1077 1076 1085 1077 1075 1086 32 1087 1086 1089 1090 1088 1086 1077 1085 1080 1103 46 32 1044 1083 1103 32 1087 1077 1088 1077 1089 1095 1105 1090 1072 32 1074 1099 1087 1086 1083 1085 1080 1090 1077 32 67 80 85 80 68 65 84 69 46)))))
+    (alert (cp:ru '(1044 1083 1103 32 1101 1090 1086 1081 32 1082 1086 1084 1087 1086 1085 1086 1074 1082 1080 32 1074 1099 1087 1086 1083 1085 1080 1090 1077 32 67 80 85 80 68 65 84 69 46 32 1047 1072 1090 1077 1084 32 1087 1086 1074 1090 1086 1088 1080 1090 1077 32 67 80 67 72 69 67 75 46)))))
+(defun c:CPCHECK ( / pick cp:cfg)
+  (if (setq pick (cp:pick)) (progn (setq cp:cfg (cadr pick)) (cp:report)))
+  (princ))
 
 ;;; ===== v2.0: ток, полюса, фазы =====
 ;;; Ведущее число токена: «С16А» -> 16, «80А» -> 80, «QS» -> nil.
@@ -395,8 +571,8 @@
     (if (and (null res) (> (strlen tk) 1) (wcmatch (substr tk 2 1) "#"))
       (progn
         (setq c (ascii (substr tk 1 1)))
-        (setq res (cond ((member c '(66 98 1042 1074)) "B") ((member c '(67 99 1057 1089)) "C")
-                        ((member c '(68 100 1044 1076)) "D"))))))
+        (setq res (cond ((member c (list 66 98 (cp:cp 1042) (cp:cp 1074))) "B") ((member c (list 67 99 (cp:cp 1057) (cp:cp 1089))) "C")
+                        ((member c (list 68 100 (cp:cp 1044) (cp:cp 1076))) "D"))))))
   res)
 ;;; Сведения об аппарате: id -> ((ключ . значение) ...).
 (defun cp:inf (id key) (cdr (assoc key (cdr (assoc id cp:info)))))
@@ -417,7 +593,7 @@
           ((= poles "1P") (if (cp:inf (car d) 'diff) "1PN" "1P")))))
 (defun cp:comb-class (d / cls need)
   (setq cls (cp:class d) need (cdr (assoc cls '(("1P" . 1.0) ("1PN" . 2.0) ("3P" . 3.0) ("4P" . 4.0)))))
-  (if (and cls need (numberp (nth 3 d)) (equal (nth 3 d) need 0.1)
+  (if (and cls need (not (cp:inf (car d) 'aux)) (numberp (nth 3 d)) (equal (nth 3 d) need 0.1)
            (or (member cls '("3P" "4P")) (cp:inf (car d) 'aphase)))
     cls))
 (defun cp:class-name (cls) (if (= cls "1PN") "1P+N" cls))
@@ -476,17 +652,54 @@
   (repeat banks
     (setq res (append res (list (list (strcat "XRM" (itoa k)) (strcat "CROSS|" name) name nil (cp:g 'devh) "CROSS" 0))) k (1+ k)))
   res)
-;;; N и PE: размер — по N отходящих 1P; ряд PE берёт сколько вместит, остальные PE — на шину PE.
-(defun cp:npe-devices ( / nn pe need ways banks name k res)
-  (setq nn 0 pe 0)
-  (foreach d cp:devices
-    (if (and (= (nth 5 d) "QF") (= (cp:inf (car d) 'poles) "1P") (not (cp:has-n d))) (setq nn (1+ nn))))
-  (setq pe (length cp:terminalgroups) need nn ways (cp:ways need) banks (cp:banks need ways)
-        name (strcat "EKF_CM_2x" (itoa ways)) k 1 cp:npe-counts (list nn pe) cp:npe-banks banks cp:npe-ways ways)
-  (if (> (max nn pe) 0)
+;;; Возврат N после аппарата с N не выводим на общую шину. PE считаем по группам XT.
+(defun cp:bus-needs ( / nn pe grp id dev)
+  (foreach grp cp:terminalgroups
+    (setq id (car grp))
+    (if (not (cp:inf id 'control))
+      (progn
+        (setq pe (cons id pe))
+        (if (not (cp:has-n (list (cp:inf id 'feeder)))) (setq nn (cons id nn))))))
+  (if (and (cp:g 'control) (cp:g 'wiring))
+    (foreach dev cp:devices
+      (if (and (member (nth 5 dev) '("KM" "KMA")) (not (cp:has-n (list (cp:inf (car dev) 'parent)))))
+        (setq nn (cons (car dev) nn)))))
+  (list (reverse nn) (reverse pe)))
+(defun cp:npe-devices ( / need ways banks name k res)
+  (setq cp:npe-counts (mapcar 'length (cp:bus-needs)) need (car cp:npe-counts)
+        ways (cp:ways need) banks (cp:banks need ways)
+        name (strcat "EKF_CM_2x" (itoa ways)) k 1 cp:npe-banks banks cp:npe-ways ways)
+  (if (> (apply 'max cp:npe-counts) 0)
     (repeat banks
       (setq res (append res (list (list (strcat "XNP" (itoa k)) (strcat "NPE|" name) name nil (cp:g 'devh) "NPE" 0))) k (1+ k))))
   res)
+;;; Один ввод на каждую шину. Остальные места раздаём по порядку групп, без повторного использования.
+(defun cp:bus-distribute (cnd pending / key dev count cat cap id n avail y)
+  (setq key (if (= cnd "N") 'source-n 'source-pe))
+  (foreach dev cp:devices
+    (if (= (nth 5 dev) "NPE")
+      (progn
+        (setq count (max 0 (1- (atoi (substr (nth 7 dev) 10)))))
+        (repeat (min count (length pending))
+          (cp:inf-put (car pending) key (car dev)) (setq pending (cdr pending))))))
+  (if pending
+    (progn
+      (setq cat (cp:cat-find (cp:ru '(1064 1080 1085 1099)) '(lambda (c) (= (cp:norm (nth 8 c)) cnd)))
+            cap (if (and cat (numberp (nth 11 cat)) (>= (nth 11 cat) 2)) (fix (nth 11 cat)) 15)
+            n 0)
+      (while pending
+        (setq n (1+ n) id (strcat "X" cnd "-" (itoa n)) avail (min (1- cap) (length pending))
+              y (- -12.0 cp:bar-height) cp:bar-height (+ cp:bar-height 20.0)
+              cp:bars (cons (list id cnd avail cap y cat) cp:bars)
+              cp:posmapl (cons (list id 0.0 y cp:railw 10.0) cp:posmapl))
+        (repeat avail (cp:inf-put (car pending) key id) (setq pending (cdr pending)))))))
+(defun cp:bus-plan ( / needs)
+  (if (or (cp:g 'rails) (cp:g 'wiring) (cp:g 'npe))
+    (progn
+      (setq needs (cp:bus-needs))
+      (cp:bus-distribute "N" (car needs))
+      (cp:bus-distribute "PE" (cadr needs))
+      (setq cp:bars (reverse cp:bars)))))
 ;;; С гребёнками: одно подключение на фазу гребёнки, N — для гребёнок 1P+N и 4P.
 (defun cp:comb-counts ( / counts ph)
   (setq counts '(0 0 0 0))
@@ -581,8 +794,30 @@
     (setq cp:wirelist (cons (list from to cnd (cp:color cnd) sec
                                   (+ (abs (- (car p1) (car p2))) (abs (- (cadr p1) (cadr p2))) (cp:asm-get 'reserve)))
                             cp:wirelist))))
-(defun cp:wires ( / xrm xnp id sec phs n ids amp prev chain src)
-  (setq cp:wirelist nil
+;;; Для ведомости сохраняем цвет проводника, а в поле «Проводник» — функцию цепи.
+(defun cp:ctrl-wire (from to ph label sec p1 p2 / w)
+  (if (and p1 p2)
+    (progn
+      (cp:wire from to ph sec p1 p2)
+      (setq w (car cp:wirelist) cp:wire-ctrl (1+ cp:wire-ctrl)
+            cp:wirelist (cons (append (list from to label) (cdddr w)) (cdr cp:wirelist))))))
+(defun cp:coil-wires (dev xnp xrm / id parent tag src sec ph estimate)
+  (setq id (car dev) parent (cp:inf id 'parent) tag (cp:inf id 'xt-control)
+        sec (if (numberp (cp:g 'ctrlsec)) (cp:g 'ctrlsec) 1.5)
+        src (cond ((cp:has-n (list parent)) parent) ((cp:inf id 'source-n)) (xnp) (t xrm))
+        ph (car (cp:wire-phases (list parent))))
+  (if tag
+    (progn
+      (cp:ctrl-wire parent (strcat tag ":1") ph "APS" sec (cp:pt parent 'bot) (cp:pt (strcat tag ":1") 'top))
+      (cp:ctrl-wire (strcat tag ":2") id ph "A1" sec (cp:pt (strcat tag ":2") 'top) (cp:pt id 'bot)))
+    ;; Обычный КМ: место управляющего контакта книга не задаёт. Длины двух жил ориентировочные.
+    (progn
+      (setq estimate T cp:wire-est (+ 2 cp:wire-est))
+      (cp:ctrl-wire parent id ph "A1*" sec (cp:pt parent 'bot) (cp:pt id 'bot))))
+  (if src (cp:ctrl-wire src id "N" (if estimate "A2*" "A2") sec
+            (cp:pt src (if (= src parent) 'bot 'mid)) (cp:pt id 'top))))
+(defun cp:wires ( / xrm xnp id sec phs n ids amp prev chain src mid ch dev d ph s a tid bar)
+  (setq cp:wirelist nil cp:wire-ctrl 0 cp:wire-est 0
         xrm (car (car (vl-remove-if-not '(lambda (d) (= (nth 5 d) "CROSS")) cp:devices)))
         xnp (car (car (vl-remove-if-not '(lambda (d) (= (nth 5 d) "NPE")) cp:devices))))
   ;; Ввод -> кросс-модуль; N кросс-модуля -> модуль N/PE.
@@ -594,7 +829,12 @@
           (progn
             (foreach ph (cp:wire-phases d) (cp:wire id xrm ph sec (cp:pt id 'bot) (cp:pt xrm 'mid)))
             (if (cp:has-n d) (cp:wire id xrm "N" sec (cp:pt id 'bot) (cp:pt xrm 'mid)))
-            (if xnp (cp:wire xrm xnp "N" sec (cp:pt xrm 'mid) (cp:pt xnp 'mid))))))))
+            (foreach dev cp:devices
+              (if (= (nth 5 dev) "NPE")
+                (cp:wire xrm (car dev) "N" sec (cp:pt xrm 'mid) (cp:pt (car dev) 'mid))))
+            (foreach bar cp:bars
+              (if (= (cadr bar) "N")
+                (cp:wire xrm (car bar) "N" sec (cp:pt xrm 'mid) (cp:pt (car bar) 'mid)))))))))
   ;; Кросс-модуль -> гребёнки: ток — сумма номиналов фазы, не больше 63 А.
   (if xrm
     (foreach s cp:segs
@@ -614,16 +854,37 @@
           (progn
             (foreach ph phs (cp:wire xrm id ph sec (cp:pt xrm 'mid) (cp:pt id 'top)))
             (if n (cp:wire xrm id "N" sec (cp:pt xrm 'mid) (cp:pt id 'top)))))
-        (setq prev id chain (mapcar 'car (vl-remove-if-not '(lambda (e) (= (cp:inf (car e) 'parent) id)) cp:devices)))
+        (setq prev id chain (mapcar 'car (vl-remove-if-not
+          '(lambda (e) (and (/= (nth 5 e) "KMA") (= (cp:inf (car e) 'parent) id))) cp:devices)))
         (foreach a chain
           (foreach ph phs (cp:wire prev a ph sec (cp:pt prev 'bot) (cp:pt a 'top)))
           (if n (cp:wire prev a "N" sec (cp:pt prev 'bot) (cp:pt a 'top)))
           (setq prev a))
+        (foreach mid (cp:inf id 'heat-inputs)
+          (setq ph (cp:heat-phase mid phs))
+          (cp:ctrl-wire prev mid ph (strcat "IN " ph) sec (cp:pt prev 'bot) (cp:pt mid 'top)))
         (foreach tid (cp:inf id 'tids)
-          (foreach ph phs (cp:wire prev tid ph sec (cp:pt prev 'bot) (cp:xt-pt tid ph)))
-          (setq src (cond (n prev) (xnp xnp) (t xrm)))
+          ;; Силовая жила канала идёт через IN/OUT. Сечение остаётся по групповому автомату.
+          (cond
+            ((setq src (cp:inf tid 'jumper))
+             (foreach ph phs (cp:wire src tid ph sec (cp:xt-pt src ph) (cp:xt-pt tid ph))))
+            ((and (cp:g 'control) (setq mid (cp:inf tid 'module)) (assoc mid cp:posmapl))
+             (setq ch (cp:s (cp:inf tid 'channel)))
+             (if (cp:inf mid 'heat-model)
+               (progn
+                 (setq ph (cp:heat-phase mid phs))
+                 (cp:ctrl-wire mid tid ph (strcat "OUT." ch " " ph) sec (cp:pt mid 'bot) (cp:xt-pt tid ph)))
+               (foreach ph phs
+                 (cp:ctrl-wire prev mid ph (strcat "IN." ch " " ph) sec (cp:pt prev 'bot) (cp:pt mid 'top))
+                 (cp:ctrl-wire mid tid ph (strcat "OUT." ch " " ph) sec (cp:pt mid 'bot) (cp:xt-pt tid ph)))))
+            (t (foreach ph phs (cp:wire prev tid ph sec (cp:pt prev 'bot) (cp:xt-pt tid ph)))))
+          (setq src (cond (n prev) ((cp:inf tid 'source-n)) (xnp) (t xrm)))
           (if src (cp:wire src tid "N" sec (if n (cp:pt prev 'bot) (cp:pt src 'mid)) (cp:xt-pt tid "N")))
-          (if xnp (cp:wire xnp tid "PE" sec (cp:pt xnp 'mid) (cp:xt-pt tid "PE")))))))
+          (setq src (cond ((cp:inf tid 'source-pe)) (xnp)))
+          (if src (cp:wire src tid "PE" sec (cp:pt src 'mid) (cp:xt-pt tid "PE")))))))
+  (if (and (cp:g 'control) (cp:g 'wiring))
+    (foreach dev cp:devices
+      (if (member (nth 5 dev) '("KM" "KMA")) (cp:coil-wires dev xnp xrm))))
   (setq cp:wirelist (reverse cp:wirelist)))
 ;;; ===== Итог для спецификации =====
 (defun cp:ceil (x) (if (equal x (fix x) 0.000001) (fix x) (1+ (fix x))))
@@ -633,6 +894,8 @@
   (setq cp:bomrows (append cp:bomrows
     (list (list kind (if cat (cp:s (nth 6 cat)) name) (if cat (cp:s (nth 2 cat)) model) qty unit
                 (if cat (cp:ru '(1076 1072)) (cp:ru '(1085 1077 1090 32 8212 32 1076 1086 1073 1072 1074 1100 1090 1077 32 1089 1090 1088 1086 1082 1091))))))))
+(defun cp:section-text (sec)
+  (rtos sec 2 (if (equal (* sec 10.0) (fix (* sec 10.0)) 0.000001) 1 2)))
 (defun cp:bom ( / groups key hit len qty cat cls mods cnt total name names)
   (setq cp:bomrows nil)
   ;; Провода: сечение + цвет.
@@ -646,8 +909,8 @@
           qty (* (cp:ceil (/ len (cp:asm-get 'round))) (cp:asm-get 'round))
           cat (cp:cat-find (cp:ru '(1055 1088 1086 1074 1086 1076)) '(lambda (c) (and (equal (cp:lead-num (nth 2 c)) (caar g) 0.01)
                                                           (vl-string-search (cadar g) (cp:s (nth 6 c)))))))
-    (cp:bom-add (cp:ru '(1055 1088 1086 1074 1086 1076)) cat (strcat (cp:ru '(1055 1088 1086 1074 1086 1076 32)) (cp:asm-get 'brand) " " (rtos (caar g) 2 1) (cp:ru '(32 1082 1074 46 32 1084 1084 44 32)) (cadar g))
-                (strcat (cp:asm-get 'brand) " " (rtos (caar g) 2 1)) qty (cp:ru '(1084))))
+    (cp:bom-add (cp:ru '(1055 1088 1086 1074 1086 1076)) cat (strcat (cp:ru '(1055 1088 1086 1074 1086 1076 32)) (cp:asm-get 'brand) " " (cp:section-text (caar g)) (cp:ru '(32 1082 1074 46 32 1084 1084 44 32)) (cadar g))
+                (strcat (cp:asm-get 'brand) " " (cp:section-text (caar g))) qty (cp:ru '(1084))))
   ;; Гребёнки: длина по модулям, отрезки режутся из шины каталога (столбец L — модулей в шине).
   (foreach cls '("1P" "1PN" "3P" "4P")
     (setq mods 0 cnt 0)
@@ -670,15 +933,14 @@
     (setq key (substr (car p) 8)
           cat (cp:cat-find (cp:ru '(1064 1080 1085 1099)) '(lambda (c) (vl-string-search key (cp:xnorm (strcat (cp:s (nth 2 c)) " " (cp:s (nth 6 c))))))))
     (cp:bom-add (cp:ru '(1064 1080 1085 1099)) cat (strcat (cp:ru '(1050 1088 1086 1089 1089 45 1084 1086 1076 1091 1083 1100 32)) key) (car p) (cdr p) (cp:ru '(1096 1090 46))))
-  ;; PE сверх ряда PE модуля N/PE — на шину PE (столбец L «Каталога» — подключений в шине).
-  (setq cnt (- (if cp:npe-counts (cadr cp:npe-counts) 0)
-               (if (vl-some '(lambda (d) (= (nth 5 d) "NPE")) cp:devices) (* cp:npe-banks (1- cp:npe-ways)) 0)))
-  (if (> cnt 0)
-    (progn
-      (setq cat (cp:cat-find (cp:ru '(1064 1080 1085 1099)) '(lambda (c) (= (cp:norm (nth 8 c)) "PE")))
-            total (if (and cat (numberp (nth 11 cat)) (> (nth 11 cat) 0)) (nth 11 cat) (1+ cnt)))
-      (cp:bom-add (cp:ru '(1064 1080 1085 1099)) cat (strcat (cp:ru '(1064 1080 1085 1072 32 80 69 32 1085 1072 32 1080 1079 1086 1083 1103 1090 1086 1088 1072 1093 44 32 1087 1086 1076 1082 1083 1102 1095 1077 1085 1080 1081 58 32)) (itoa (1+ cnt))) (cp:ru '(1096 1080 1085 1072 32 80 69))
-                  (cp:ceil (/ (float (1+ cnt)) total)) (cp:ru '(1096 1090 46)))))
+  ;; Отдельные шины показаны на чертеже. Шины внутри модуля входят в XNP.
+  (foreach cls '("N" "PE")
+    (setq groups (vl-remove-if-not '(lambda (bar) (= (cadr bar) cls)) cp:bars))
+    (if groups
+      (progn
+        (setq cat (nth 5 (car groups)) total (nth 3 (car groups)))
+        (cp:bom-add (cp:ru '(1064 1080 1085 1099)) cat (strcat (cp:ru '(1064 1080 1085 1072 32)) cls (cp:ru '(32 1085 1072 32 1080 1079 1086 1083 1103 1090 1086 1088 1072 1093 44 32 1087 1086 1076 1082 1083 1102 1095 1077 1085 1080 1081 32)) (itoa total))
+                    (strcat (cp:ru '(1064 1080 1085 1072 32)) cls) (length groups) (cp:ru '(1096 1090 46))))))
   ;; Корпус.
   (if cp:case
     (progn
@@ -715,23 +977,32 @@
         (setq cp:case-cache (reverse res)))))
   cp:case-cache)
 ;;; Запись: (серия артикул наименование тип установка Ш В Г рядов модулей секций шаг короб поле).
-(defun cp:case-fits (c / duct field)
-  (setq duct (if (nth 12 c) (nth 12 c) 0.0) field (if (nth 13 c) (nth 13 c) 0.0))
-  (if (= (nth 3 c) "MOD")
-    (and (nth 8 c) (nth 9 c) (>= (nth 8 c) cp:totalrows) (>= (nth 9 c) (cp:g 'slots)))
-    (and (>= (- (nth 5 c) (* 2 field) (* 2 duct)) (+ cp:railw 10.0))
-         (>= (- (nth 6 c) (* 2 field)) (* cp:totalrows cp:rowpitch)))))
-(defun cp:case-pick ( / best)
-  (setq cp:case-note nil)
-  (cond ((not (cp:g 'rails)) nil)
-        ((= (vl-string-trim " " (cp:s (cp:g 'case))) "-") nil)
+(defun cp:bar-gap () (if (numberp cp:bar-height) cp:bar-height 0.0))
+(defun cp:case-fits (c / duct field width height)
+  (setq duct (if (nth 12 c) (nth 12 c) 0.0) field (if (nth 13 c) (nth 13 c) 0.0)
+        width (+ cp:railw (if (> duct 0.0) 20.0 10.0))
+        height (+ (cp:g 'h) (cp:bar-gap)))
+  (and (>= (- (nth 5 c) (* 2 field) (* 2 duct)) (- width 0.001))
+       (>= (- (nth 6 c) (* 2 field)) (- height 0.001))
+       (if (= (nth 3 c) "MOD")
+         (and (nth 8 c) (nth 9 c) (>= (nth 8 c) cp:totalrows) (>= (nth 9 c) (cp:g 'slots)))
+         (>= (- (nth 6 c) (* 2 field)) (+ (* cp:totalrows cp:rowpitch) (cp:bar-gap))))))
+(defun cp:case-pick ( / best mode)
+  (setq cp:case-note nil mode (vl-string-trim " " (cp:s (cp:g 'case))))
+  (cond ((cp:g 'aux-warnings)
+         (setq cp:case-note (cp:ru '(1056 1072 1089 1095 1105 1090 32 1085 1077 1087 1086 1083 1085 1099 1081 46 32 1055 1088 1086 1074 1077 1088 1100 1090 1077 32 1044 1086 1087 95 1082 1086 1085 1090 1072 1082 1090 1099 46 32 1055 1086 1076 1073 1086 1088 32 1082 1086 1088 1087 1091 1089 1072 32 1087 1088 1086 1087 1091 1097 1077 1085 46))) nil)
+        ((or (not (cp:g 'rails)) (= mode "-")) nil)
+        ((/= mode "")
+         (cond ((not (setq best (cp:case-pick1 "")))
+                (setq cp:problem (strcat (cp:ru '(1040 1088 1090 1080 1082 1091 1083 32 1085 1077 32 1085 1072 1081 1076 1077 1085 32 1074 32 83 88 95 1050 1086 1088 1087 1091 1089 1072 46 99 115 118 32 8212 32)) mode)) nil)
+               ((not (cp:case-fits best))
+                (setq cp:problem (strcat (cp:ru '(1050 1086 1088 1087 1091 1089 32)) mode (cp:ru '(32 1084 1072 1083 32 1076 1083 1103 32 1088 1077 1077 1082 32 1080 32 1096 1080 1085 32 1089 32 1079 1072 1076 1072 1085 1085 1099 1084 32 1088 1077 1079 1077 1088 1074 1086 1084 46 32 1044 1083 1103 32 1072 1074 1090 1086 1087 1086 1076 1073 1086 1088 1072 32 1086 1095 1080 1089 1090 1080 1090 1077 32 1072 1088 1090 1080 1082 1091 1083 46)))) nil)
+               (t best)))
+        ((null (cp:cases)) (setq cp:case-note (cp:ru '(1053 1077 32 1091 1076 1072 1083 1086 1089 1100 32 1087 1088 1086 1095 1080 1090 1072 1090 1100 32 83 88 95 1050 1086 1088 1087 1091 1089 1072 46 99 115 118 46 32 1050 1086 1088 1087 1091 1089 32 1085 1077 32 1074 1099 1073 1088 1072 1085 46))) nil)
         ((setq best (cp:case-pick1 (cp:g 'caseseries))) best)
-        ((/= (cp:norm (cp:g 'caseseries)) "")
-         (if (setq best (cp:case-pick1 ""))
-           (setq cp:case-note (strcat (cp:ru '(1042 32 1089 1077 1088 1080 1080 32)) (cp:s (cp:g 'caseseries)) (cp:ru '(32 1082 1086 1088 1087 1091 1089 32 1085 1077 32 1087 1086 1076 1093 1086 1076 1080 1090 44 32 1074 1079 1103 1090 32 1076 1088 1091 1075 1086 1081 46))))
-           (setq cp:case-note (cp:ru '(1055 1086 1076 1093 1086 1076 1103 1097 1077 1075 1086 32 1082 1086 1088 1087 1091 1089 1072 32 1074 32 83 88 95 1050 1086 1088 1087 1091 1089 1072 46 99 115 118 32 1085 1077 1090 46))))
-         best)
-        (t (setq cp:case-note (cp:ru '(1055 1086 1076 1093 1086 1076 1103 1097 1077 1075 1086 32 1082 1086 1088 1087 1091 1089 1072 32 1074 32 83 88 95 1050 1086 1088 1087 1091 1089 1072 46 99 115 118 32 1085 1077 1090 46))) nil)))
+        ((and (/= (cp:norm (cp:g 'caseseries)) "") (setq best (cp:case-pick1 "")))
+         (setq cp:case-note (strcat (cp:ru '(1042 32 1089 1077 1088 1080 1080 32)) (cp:s (cp:g 'caseseries)) (cp:ru '(32 1085 1077 1090 32 1087 1086 1076 1093 1086 1076 1103 1097 1077 1075 1086 32 1082 1086 1088 1087 1091 1089 1072 46 32 1042 1079 1103 1090 1072 32 1089 1077 1088 1080 1103 32)) (car best) ".")) best)
+        (t (setq cp:case-note (cp:ru '(1055 1086 1076 1093 1086 1076 1103 1097 1077 1075 1086 32 1082 1086 1088 1087 1091 1089 1072 32 1074 32 83 88 95 1050 1086 1088 1087 1091 1089 1072 46 99 115 118 32 1085 1077 1090 46 32 1055 1088 1086 1074 1077 1088 1100 1090 1077 32 1075 1072 1073 1072 1088 1080 1090 1099 46))) nil)))
 (defun cp:case-pick1 (ser / mode series best area c)
   (setq mode (vl-string-trim " " (cp:s (cp:g 'case))) series (cp:norm ser))
   (cond ((/= mode "") (vl-some '(lambda (c) (if (= (cp:norm (nth 1 c)) (cp:norm mode)) c)) (cp:cases)))
@@ -850,10 +1121,10 @@
 (defun cp:case-box (side / sw sh cx cy)
   (if cp:case
     (progn
-      (setq sw (nth 5 cp:case) sh (nth 6 cp:case) cx (/ cp:railw 2.0) cy (/ (+ (cp:yc 0) (cp:yc (1- cp:totalrows))) 2.0))
+      (setq sw (nth 5 cp:case) sh (nth 6 cp:case) cx (/ cp:railw 2.0) cy (/ (- (cp:g 'h) (cp:bar-gap)) 2.0))
       (cond ((= side 'left) (- cx (/ sw 2.0))) ((= side 'right) (+ cx (/ sw 2.0)))
             ((= side 'top) (+ cy (/ sh 2.0))) (t (- cy (/ sh 2.0)))))
-    (cond ((= side 'left) 0.0) ((= side 'right) (cp:g 'w)) ((= side 'top) (cp:g 'h)) (t 0.0))))
+    (cond ((= side 'left) 0.0) ((= side 'right) (cp:g 'w)) ((= side 'top) (cp:g 'h)) (t (- (cp:bar-gap))))))
 (defun cp:draw-rails ( / r duct gap y1 y2 ytop ybot)
   (setq r 0)
   (repeat cp:totalrows
@@ -874,6 +1145,24 @@
               (setq y1 (/ (+ (cp:yc r) (cp:yc (1+ r))) 2.0))
               (cp:rect -10.0 (- y1 (/ duct 2.0)) (+ cp:railw 10.0) (+ y1 (/ duct 2.0)) "CP_DUCT")
               (setq r (1+ r)))))))))
+;;; Схематически показываем точки подключения. Шаг отверстий не является монтажным размером.
+(defun cp:draw-bar (x y width ht cnd label count / lay pad step i)
+  (setq lay (if (= cnd "PE") "CP_PE" "CP_N") pad (min (* 0.38 width) (* 2.0 ht))
+        step (/ (- width pad) (float count)) i 0)
+  (cp:rect x (- y (/ ht 2.0)) (+ x width) (+ y (/ ht 2.0)) lay)
+  (cp:text (+ x (/ pad 2.0)) y (* 0.54 ht) label (- pad 0.5) lay)
+  (repeat count
+    (cp:circle (+ x pad (* (+ 0.5 i) step)) y (min (* ht 0.24) (* step 0.3)) lay)
+    (setq i (1+ i))))
+(defun cp:draw-buses ( / bar dev p count width ht)
+  (foreach bar cp:bars
+    (cp:draw-bar 0.0 (nth 4 bar) cp:railw 10.0 (cadr bar) (car bar) (nth 3 bar)))
+  (foreach dev cp:devices
+    (if (and (= (nth 5 dev) "NPE") (setq p (assoc (car dev) cp:posmapl)))
+      (progn
+        (setq count (atoi (substr (nth 7 dev) 10)) width (nth 3 p) ht (min 7.0 (/ (nth 4 p) 6.0)))
+        (cp:draw-bar (cadr p) (+ (caddr p) ht) width ht "N" "N" count)
+        (cp:draw-bar (cadr p) (- (caddr p) ht) width ht "PE" "PE" count)))))
 (defun cp:draw-combs ( / p ytop ybot)
   (foreach s cp:segs
     (if (setq p (assoc (car (nth 4 s)) cp:posmapl))
@@ -899,12 +1188,17 @@
               ((= (cdr entry) (cadr spec)) (setq cfg (subst (cons key (caddr spec)) entry cfg)))))
       (setq cfg (cons '(caption-version . 1) cfg))))
   cfg)
+(defun cp:settings (cfg / pair)
+  (setq cfg (cp:caption-settings cfg))
+  (foreach pair '((xtstart . 1) (ctrlsec . 1.5) (control . T))
+    (if (null (assoc (car pair) cfg)) (setq cfg (cons pair cfg))))
+  cfg)
 (defun cp:defaults ( / cfg last)
   (setq cfg '((nrows . 0) (slots . 24) (pitch . 18.0) (reserve . 20.0)
               (gap . 60.0) (devh . 90.0)))
   (if (setq last (vlax-ldata-get "SX_PANEL" "last")) (setq cfg last))
   (if (null (assoc 'railpitch cfg)) (setq cfg (cons (cons 'railpitch (cp:railpitch-default cfg)) cfg)))
-  (setq cfg (cp:caption-settings cfg))
+  (setq cfg (cp:settings cfg))
   (if (null (assoc 'oneblock cfg)) (setq cfg (cons '(oneblock . T) cfg)))
   (if (null (assoc 'gap cfg)) (setq cfg (cons '(gap . 60.0) cfg)))
   ;; v2.0: новые компоновки — фазы, гребёнки, N/PE, провода, корпус, запись в Excel.
@@ -924,17 +1218,25 @@
             (and (member key '(nrows slots)) (not (equal val (fix val) 0.000001))))
       (setq good nil)
       (cp:put key (if (member key '(nrows slots)) (fix val) val))))
+  (foreach key '(xtstart ctrlsec)
+    (if (setq val (get_tile (strcase (vl-symbol-name key) T)))
+      (if (or (not (setq val (cp:num val))) (<= val 0)
+              (and (= key 'xtstart) (or (> val 999999) (/= val (fix val))))
+              (and (= key 'ctrlsec) (> val 2.5)))
+        (setq good nil)
+        (cp:put key (if (= key 'xtstart) (fix val) val)))))
   (if good
     (progn
       (cp:put 'oneblock (= (get_tile "oneblock") "1"))
       ;; Флажки и поля v2.0: в старых окнах их нет — значение не меняется.
-      (foreach key '(comb dense npe excel)
-        (if (setq val (get_tile (strcase (vl-symbol-name key) T))) (progn (cp:put key (= val "1")) (if (= key 'comb) (cp:put 'wiring (= val "1"))))))
+      (foreach key '(comb dense npe excel control wiring)
+        (if (setq val (get_tile (strcase (vl-symbol-name key) T))) (progn (cp:put key (= val "1")) (if (and (= key 'comb) (not (get_tile "wiring"))) (cp:put 'wiring (= val "1"))))))
+      (if (not (cp:g 'wiring)) (cp:put 'control nil))
       (if (setq val (get_tile "rails")) (cp:put 'rails (= val "1")))
       (foreach key '(case caseseries)
         (if (setq val (get_tile (strcase (vl-symbol-name key) T))) (cp:put key (vl-string-trim " " val))))
       (cp:put 'library (get_tile "library")) (cp:put 'panel (nth (atoi (get_tile "panel")) cp:panels)) (done_dialog 1))
-    (set_tile "status" (cp:ru '(1055 1088 1086 1074 1077 1088 1100 1090 1077 32 1088 1072 1079 1084 1077 1088 1099 32 1080 32 1094 1077 1083 1086 1077 32 1082 1086 1083 1080 1095 1077 1089 1090 1074 1086 32 1088 1077 1077 1082 47 1084 1086 1076 1091 1083 1077 1081 46 32 1056 1077 1079 1077 1088 1074 58 32 48 8211 57 57 32 37 46 32 1056 1103 1076 1086 1074 58 32 48 32 8212 32 1072 1074 1090 1086 46)))))
+    (set_tile "status" (cp:ru '(1055 1088 1086 1074 1077 1088 1100 1090 1077 32 1088 1072 1079 1084 1077 1088 1099 44 32 1088 1077 1079 1077 1088 1074 32 48 8211 57 57 32 37 44 32 1085 1086 1084 1077 1088 32 88 84 32 1086 1090 32 49 44 32 1089 1077 1095 1077 1085 1080 1077 32 1076 1086 32 50 44 53 32 1084 1084 178 46)))))
 (defun cp:dialog ( / id res key path)
   (cp:put 'railpitch (cp:railpitch-default cp:cfg))
   (cp:put 'textheight (cp:label-height 'textheight 6.0))
@@ -950,10 +1252,10 @@
     (set_tile "library" (cp:s (cp:g 'library)))
     (start_list "panel") (mapcar 'add_list cp:panels) (end_list)
     (set_tile "panel" (itoa (if (member (cp:g 'panel) cp:panels) (vl-position (cp:g 'panel) cp:panels) 0)))
-    (foreach key '(nrows slots pitch reserve railpitch devh textheight xttextheight)
+    (foreach key '(nrows slots pitch reserve railpitch devh textheight xttextheight xtstart ctrlsec)
       (set_tile (strcase (vl-symbol-name key) T) (cp:s (cp:g key))))
     (set_tile "oneblock" (if (if (assoc 'oneblock cp:cfg) (cp:g 'oneblock) T) "1" "0"))
-    (foreach key '(comb dense npe excel rails)
+    (foreach key '(comb dense npe excel rails control wiring)
       (set_tile (strcase (vl-symbol-name key) T) (if (cp:g key) "1" "0")))
     (foreach key '(case caseseries)
       (set_tile (strcase (vl-symbol-name key) T) (cp:s (cp:g key))))
@@ -1167,7 +1469,7 @@
      (cond ((and (caddr parts) (member (car parts) '("3P" "4P"))) "DA_4P_135")
            ((= (car parts) "1P") "AV_1P_18") ((= (car parts) "2P") "AV_2P_36")
            ((= (car parts) "3P") "AV_3P_54") ((= (car parts) "4P") "AV_4P_72")))
-    ((= (nth 5 d) "KM") "CT_ACDC_4P_63A_FRONT")
+    ((member (nth 5 d) '("KM" "KMA")) "CT_ACDC_4P_63A_FRONT")
     ((= (nth 5 d) "PS") (if (member "ARV-DRP480-PFC-24" cp:blocknames) "ARV-DRP480-PFC-24" nil))))
 (defun cp:measure (name scale rot state / key cached blocks tmp ob p1 p2 result)
   (setq key (list name scale rot state))
@@ -1204,7 +1506,7 @@
   (if (vl-catch-all-error-p lay) (setq lay (vla-add (vla-get-layers cp:doc) name)))
   (vla-put-color lay color) name)
 (defun cp:layers ()
-  (foreach p '(("CP_DEVICES" 7) ("CP_TEXT" 7) ("CP_RAIL" 8) ("CP_CASE" 8) ("CP_DUCT" 9) ("CP_COMB" 1)) (cp:layer (car p) (cadr p))))
+  (foreach p '(("CP_DEVICES" 7) ("CP_TEXT" 7) ("CP_RAIL" 8) ("CP_CASE" 8) ("CP_DUCT" 9) ("CP_COMB" 1) ("CP_PE" 3) ("CP_N" 5)) (cp:layer (car p) (cadr p))))
 
 (defun cp:style ( / st)
   (setq st (vl-catch-all-apply 'vla-item (list (vla-get-textstyles cp:doc) "CP_GOST")))
@@ -1235,6 +1537,16 @@
   (vla-put-primaryunitsprecision ob 0) (vla-put-textoverride ob "<>"))
 (defun cp:yc (row) (- cp:rowtop (* row cp:rowpitch)))
 (defun cp:breaker-pos-p (pos) (= (nth 5 (car pos)) "QF"))
+;;; Условный вид рядом с автоматом. Ширина — из G. Границы по высоте показаны по автомату.
+(defun cp:draw-aux (id x y h / item w ob)
+  (foreach item (cp:inf id 'aux)
+    (if (setq w (nth 4 item))
+      (progn
+        (cp:rect x (- y (/ h 2.0)) (+ x w) (+ y (/ h 2.0)) "CP_DEVICES")
+        (setq ob (cp:text (+ x (/ w 2.0)) y (min 3.0 (* 0.7 w))
+                   (strcat (cadr item) "  " (car item) "  " (caddr item)) (* 0.9 h) "CP_TEXT"))
+        (vla-put-rotation ob (/ pi 2.0))
+        (setq x (+ x w))))))
 (defun cp:device (pos left / d x y w h ob part curve at tag rating label ph height room)
   (setq d (car pos) x (+ left (nth 2 pos)) y (cp:yc (cadr pos)) w (* (nth 3 d) (cp:g 'pitch)) h (nth 4 d))
   (setq ob (cp:place-block (list (nth 7 d) (nth 8 d) (nth 9 d) (nth 10 d)) x y "CP_DEVICES" (car d)))
@@ -1247,6 +1559,7 @@
               ((= tag "CURVE") (vla-put-textstring at (if curve curve "")))
               ((= tag "POLES") (vla-put-textstring at (car part)))
               ((= tag "DESCRIPTION") (vla-put-textstring at (nth 2 d)))))))
+  (if (= (nth 5 d) "QF") (cp:draw-aux (car d) (+ x w) y h))
   (setq label (car d))
   (if (setq ph (cp:inf (car d) 'aphase)) (setq label (strcat label " " ph (if (cp:inf (car d) 'assumed) "?" ""))))
   (setq x (+ x (/ w 2.0)) y (+ y (/ h 2.0) 8.0) height (cp:label-height 'textheight 6.0))
@@ -1271,6 +1584,7 @@
       (progn
         (setq ob (cp:text (+ x (/ (nth 3 d) 2.0)) (+ y (/ (nth 4 d) 2.0) 17.0) (cp:label-height 'xttextheight 3.0) (car d) 33.0 "CP_TEXT"))
         (vla-put-rotation ob (/ pi 2.0)))))
+  (if (or (cp:g 'rails) (cp:g 'npe) (cp:g 'wiring)) (cp:draw-buses))
   (if cp:segs (cp:draw-combs))
   (cp:draw-list (+ (max w (cp:case-box 'right)) 35.0) top)
   (cp:text (/ w 2.0) (- y0 22.0) 4.0
@@ -1287,14 +1601,34 @@
               (apply 'strcat (mapcar '(lambda (d) (strcat (car d) "=" (cp:inf (car d) 'aphase) " ")) note)))
       (+ w 20.0) "CP_TEXT")))
 
-(defun cp:draw-list (x top / y d txt ob r)
+(defun cp:draw-list (x top / y d txt ob r item)
   (cp:text (+ x 130.0) (+ top 10.0) 5.0 (cp:ru '(1040 1087 1087 1072 1088 1072 1090 1099 32 1097 1080 1090 1072)) 260.0 "CP_TEXT")
   (setq y (- top 10.0))
   (foreach d cp:devices
     (setq txt (strcat (car d) "   " (nth 2 d) "   [" (cp:s (nth 3 d)) " DIN]"))
     (setq ob (vla-addtext cp:space txt (cp:p x y) 4.0))
     (vla-put-layer ob "CP_TEXT") (vla-put-stylename ob "CP_GOST")
-    (setq y (- y 10.0)))
+    (setq y (- y 10.0))
+    (foreach item (cp:inf (car d) 'aux)
+      (cp:text (+ x 130) y 3.5
+        (strcat (car d) " + " (cadr item) "   " (car item) "   " (caddr item) "   " (nth 3 item)
+                "   " (if (nth 4 item) (strcat (rtos (nth 4 item) 2 2) (cp:ru '(32 1084 1084))) (cp:ru '(1096 1080 1088 1080 1085 1072 32 1085 1077 32 1079 1072 1076 1072 1085 1072)))) 260 "CP_TEXT")
+      (setq y (- y 8.0))))
+  (foreach item (cp:g 'aux-warnings)
+    (cp:text (+ x 130) y 3.5 item 260 "CP_TEXT")
+    (setq y (- y 8.0)))
+  (if (cp:g 'rail-data)
+    (progn
+      (cp:text (+ x 130.0) (- y 5.0) 4.5 (cp:rail-title) 260.0 "CP_TEXT")
+      (setq y (- y 17.0))
+      (foreach r (cp:g 'rail-data)
+        (cp:text (+ x 130.0) y 4.0 (cp:rail-line r) 260.0 "CP_TEXT")
+        (setq y (- y 8.0)))
+      (if (> cp:wire-ctrl 0)
+        (progn
+          (cp:text (+ x 130.0) y 3.5
+            (strcat (cp:ru '(1059 1087 1088 1072 1074 1083 1077 1085 1080 1077 44 32 1087 1088 1086 1074 1086 1076 1086 1074 32)) (itoa cp:wire-ctrl) (cp:ru '(46 32 1048 1079 32 1085 1080 1093 32 1086 1094 1077 1085 1086 1095 1085 1086 32 40 42 41 32)) (itoa cp:wire-est)) 260.0 "CP_TEXT")
+          (setq y (- y 8.0))))))
   (if cp:bomrows
     (progn
       (setq y (- y 8.0))
@@ -1412,7 +1746,7 @@
                  (assoc -3 (entget (car ss) (list cp:app))) (setq cfg (vlax-ldata-get ob "settings")))
           (list ob cfg (cp:block-frame ob))
           (progn (princ (cp:ru '(1069 1090 1086 32 1085 1077 32 1082 1086 1084 1087 1086 1085 1086 1074 1082 1072 44 32 1089 1086 1079 1076 1072 1085 1085 1072 1103 32 67 80 68 82 65 87 46))) nil))))))
-(defun cp:run (update edit / *error* pick old new staged frame point undo path ready cp:failure)
+(defun cp:run (update edit / *error* new undo cp:quiet cp:failure)
   (defun *error* (msg)
     (cp:close-book) (cp:lib-close)
     (if (null new) (cp:cleanup-new))
@@ -1421,15 +1755,21 @@
       (progn (princ (strcat "\nCPDRAW: " msg " [" (vl-princ-to-string cp:stage) "]"))
              (if (getenv "CP_Debug") (vl-catch-all-apply 'vl-bt nil))))
     (princ))
+  (cp:execute update edit nil)
+  (princ))
+;;; В пакетном режиме pick уже получен из DWG. Переменные new и undo принадлежат вызывающему обработчику.
+(defun cp:execute (update edit pick / old staged frame point path ready note)
   (setq cp:stage 'start)
   (setq cp:doc (vla-get-activedocument (vlax-get-acad-object)) cp:newdef nil cp:measure-cache nil cp:pendingnew nil cp:pendingparts nil cp:pendinggroup nil
         cp:case-cache nil cp:asm nil)
   (if update
     (progn
-      (if (null (setq pick (cp:pick))) (exit))
-      (setq old (car pick) cp:cfg (cp:caption-settings (cadr pick)) frame (caddr pick) point (car frame)))
+      (if (and (not pick) (or cp:quiet (null (setq pick (cp:pick))))) (exit))
+      (setq old (car pick) cp:cfg (cp:settings (cadr pick)) frame (caddr pick) point (car frame)))
     (setq cp:cfg (cp:defaults)))
   (setq path (cp:g 'path))
+  (if (and cp:quiet (or (null path) (= path "") (not (findfile path))))
+    (cp:fail (strcat (cp:ru '(1050 1085 1080 1075 1072 32 1082 1086 1084 1087 1086 1085 1086 1074 1082 1080 32 1085 1077 32 1085 1072 1081 1076 1077 1085 1072 46 32)) (cp:s path))))
   (if (or (null path) (not (findfile path))) (setq path (getfiled (cp:ru '(69 120 99 101 108 32 1089 32 1086 1076 1085 1086 1083 1080 1085 1077 1081 1082 1086 1081)) "" "xlsx;xlsm;xls" 0)))
   (if (null path) (exit))
   (cp:put 'path path) (setq cp:stage 'read-book) (cp:read-book path)
@@ -1443,10 +1783,15 @@
     (cp:import-library)
     (setq cp:stage 'collect) (cp:collect (cp:g 'panel)) (setq cp:stage 'apply-sizes) (cp:apply-sizes)
     (if (or edit (vl-some '(lambda (d) (null (nth 7 d))) cp:devices))
-      (progn (setq cp:stage 'sizes-dialog) (if (not (cp:sizes-dialog)) (exit))))
+      (if cp:quiet (cp:fail (cp:ru '(1053 1072 1079 1085 1072 1095 1100 1090 1077 32 1073 1083 1086 1082 1080 32 1085 1086 1074 1099 1093 32 1072 1087 1087 1072 1088 1072 1090 1086 1074 32 1095 1077 1088 1077 1079 32 67 80 69 68 73 84 46)))
+        (progn (setq cp:stage 'sizes-dialog) (if (not (cp:sizes-dialog)) (exit)))))
     (setq cp:stage 'plan)
     (if (cp:plan) (setq ready T)
-      (progn (alert cp:problem) (if (not (cp:dialog)) (exit)))))
+      (if cp:quiet (cp:fail cp:problem)
+        (progn (alert cp:problem) (if (not (cp:dialog)) (exit))))))
+  (foreach note (cp:g 'aux-warnings) (princ (strcat "\n" note)))
+  (if (and (cp:g 'aux-warnings) (not cp:quiet))
+    (alert (strcat cp:case-note "\n" (car (cp:g 'aux-warnings)) "\n" (cp:ru '(1042 1089 1077 32 1079 1072 1084 1077 1095 1072 1085 1080 1103 32 8212 32 1074 32 1082 1086 1084 1072 1085 1076 1085 1086 1081 32 1089 1090 1088 1086 1082 1077 32 40 70 50 41 46)))))
   (if (not update)
     (progn
       (setq point (getpoint (cp:ru '(1059 1082 1072 1078 1080 1090 1077 32 1090 1086 1095 1082 1091 32 1074 1089 1090 1072 1074 1082 1080 32 1082 1086 1084 1087 1086 1085 1086 1074 1082 1080 32 1072 1087 1087 1072 1088 1072 1090 1086 1074 58 32))))
@@ -1462,15 +1807,63 @@
     (setq staged (cp:separate staged (cp:block-frame staged))))
   (if old (cp:container-delete old))
   (setq new staged cp:pendingparts nil cp:pendinggroup nil cp:pendingnew nil)
-  (vlax-ldata-put "SX_PANEL" "last" cp:cfg)
+  (if (not cp:quiet) (vlax-ldata-put "SX_PANEL" "last" cp:cfg))
   (vla-endundomark cp:doc) (setq undo nil)
-  (cp:lib-close) (vla-regen cp:doc 1)
+  (cp:lib-close) (if (not cp:quiet) (vla-regen cp:doc 1))
   ;; Сборка в Excel — после чертежа; сбой записи чертёж не отменяет.
-  (if (and (cp:g 'excel) (cp:g 'wiring))
-    (if (vl-catch-all-error-p (setq ready (vl-catch-all-apply 'cp:write-asm)))
-      (progn (cp:close-book) (alert (strcat (cp:ru '(1057 1073 1086 1088 1082 1072 32 1097 1080 1090 1072 32 1085 1077 32 1079 1072 1087 1080 1089 1072 1085 1072 32 1074 32 69 120 99 101 108 58 32)) (vl-catch-all-error-message ready)))))
-    (princ (cp:ru '(10 1057 1073 1086 1088 1082 1072 32 1074 32 69 120 99 101 108 32 1074 1099 1082 1083 1102 1095 1077 1085 1072 32 1076 1083 1103 32 1101 1090 1086 1081 32 1082 1086 1084 1087 1086 1085 1086 1074 1082 1080 46 32 1042 1082 1083 1102 1095 1080 1090 1077 32 171 1047 1072 1087 1080 1089 1072 1090 1100 32 1074 32 69 120 99 101 108 187 32 1095 1077 1088 1077 1079 32 67 80 69 68 73 84 46))))
+  (if (not cp:quiet)
+    (if (and (cp:g 'excel) (cp:g 'wiring))
+      (if (vl-catch-all-error-p (setq ready (vl-catch-all-apply 'cp:write-asm)))
+        (progn (cp:close-book) (alert (strcat (cp:ru '(1057 1073 1086 1088 1082 1072 32 1097 1080 1090 1072 32 1085 1077 32 1079 1072 1087 1080 1089 1072 1085 1072 32 1074 32 69 120 99 101 108 58 32)) (vl-catch-all-error-message ready)))))
+      (princ (cp:ru '(10 1057 1073 1086 1088 1082 1072 32 1074 32 69 120 99 101 108 32 1074 1099 1082 1083 1102 1095 1077 1085 1072 32 1076 1083 1103 32 1101 1090 1086 1081 32 1082 1086 1084 1087 1086 1085 1086 1074 1082 1080 46 32 1042 1082 1083 1102 1095 1080 1090 1077 32 171 1047 1072 1087 1080 1089 1072 1090 1100 32 1074 32 69 120 99 101 108 187 32 1095 1077 1088 1077 1079 32 67 80 69 68 73 84 46)))))
   (princ (strcat (cp:ru '(10 1050 1086 1084 1087 1086 1085 1086 1074 1082 1072 32 1087 1086 1089 1090 1088 1086 1077 1085 1072 58 32)) (cp:g 'panel) (cp:ru '(44 32 1072 1087 1087 1072 1088 1072 1090 1086 1074 32)) (itoa (length cp:devices)) (cp:ru '(44 32 1082 1083 1077 1084 1084 32)) (itoa (length cp:terminals)) "."))
+  T)
+
+;;; Сначала снимок ссылок, затем замена. Копии отдельных деталей в реестр исходной группы не входят.
+(defun cp:linked (entity / ob cfg)
+  (if (cp:part-id entity) (cp:parts-pick entity)
+    (if (and (= (cdr (assoc 0 (entget entity))) "INSERT")
+             (assoc -3 (entget entity (list cp:app)))
+             (setq ob (vlax-ename->vla-object entity) cfg (vlax-ldata-get ob "settings")))
+      (list ob cfg (cp:block-frame ob)))))
+(defun cp:collect-links ( / ss app idx entity id seen link result)
+  (foreach app (list cp:app cp:partsapp)
+    (if (setq ss (ssget "_X" (list '(67 . 0) (list -3 (list app)))))
+      (progn
+        (setq idx 0)
+        (repeat (sslength ss)
+          (setq entity (ssname ss idx) idx (1+ idx) id (cp:part-id entity))
+          (if (not (and id (member id seen)))
+            (progn
+              (setq link (vl-catch-all-apply 'cp:linked (list entity)))
+              (cond ((vl-catch-all-error-p link) (setq result (cons link result)))
+                    (link (setq result (cons link result)) (if id (setq seen (cons id seen)))))))))))
+  (reverse result))
+(defun cp:batch-one (pick / cp:quiet cp:failure new undo result)
+  (setq cp:quiet T cp:pendingparts nil cp:pendinggroup nil cp:pendingnew nil cp:newdef nil)
+  (princ (strcat "\nCPUPDATEALL  " (cp:s (cdr (assoc 'panel (cadr pick))))))
+  (setq result (vl-catch-all-apply 'cp:execute (list T nil pick)))
+  (if (vl-catch-all-error-p result)
+    (progn
+      (cp:close-book) (cp:lib-close)
+      (if (not new) (vl-catch-all-apply 'cp:cleanup-new nil))
+      (if undo (vl-catch-all-apply 'vla-endundomark (list cp:doc)))
+      (if (not cp:failure) (princ (strcat " [" (vl-princ-to-string cp:stage) "] " (vl-catch-all-error-message result))))))
+  (if new T nil))
+(defun cp:update-all ( / ok failed item status)
+  (setq ok 0 failed 0)
+  (foreach item (cp:collect-links)
+    (setq status (if (vl-catch-all-error-p item) item (vl-catch-all-apply 'cp:batch-one (list item))))
+    (if (and status (not (vl-catch-all-error-p status))) (setq ok (1+ ok))
+      (progn
+        (if (vl-catch-all-error-p status) (princ (strcat "\nCPUPDATEALL  " (vl-catch-all-error-message status))))
+        (setq failed (1+ failed)))))
+  (if (> ok 0) (vl-catch-all-apply 'vla-regen (list cp:doc 1)))
+  (list ok failed))
+(defun c:CPUPDATEALL ( / counts)
+  (setq counts (cp:update-all))
+  (princ (strcat "\nCPUPDATEALL  " (cp:ru '(1054 1073 1085 1086 1074 1083 1077 1085 1086 32)) (itoa (car counts)) (cp:ru '(44 32 1086 1096 1080 1073 1086 1082 32)) (itoa (cadr counts))
+                 (cp:ru '(46 32 1055 1072 1082 1077 1090 1085 1086 1077 32 1086 1073 1085 1086 1074 1083 1077 1085 1080 1077 32 1085 1077 32 1084 1077 1085 1103 1077 1090 32 69 120 99 101 108 46))))
   (princ))
 (defun c:CPDRAW () (cp:run nil T))
 (defun c:CPUPDATE () (cp:run T nil))
@@ -1499,5 +1892,5 @@
         (vla-regen cp:doc 1)
         (princ (cp:ru '(1050 1086 1084 1087 1086 1085 1086 1074 1082 1072 32 1088 1072 1079 1076 1077 1083 1077 1085 1072 32 1085 1072 32 1086 1090 1076 1077 1083 1100 1085 1099 1077 32 1086 1073 1098 1077 1082 1090 1099 46))))))
   (princ))
-(princ (strcat "\nSX_Panel v" cp:version ": CPDRAW / CPUPDATE / CPEDIT / CPDELETE / CPEXPLODE"))
+(princ (strcat "\nSX_Panel v" cp:version ": CPDRAW / CPUPDATE / CPEDIT / CPCHECK / CPUPDATEALL / CPDELETE / CPEXPLODE"))
 (princ)

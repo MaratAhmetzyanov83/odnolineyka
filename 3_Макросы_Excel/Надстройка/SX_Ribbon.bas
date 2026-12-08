@@ -32,6 +32,18 @@ End Sub
 ' ---------------------------------------------------------------- лента
 Public Sub SX_OnAction(control As Object)
     Select Case control.ID
+        Case "sxAddContact": SX_AddContact
+        Case "sxFollowLine": SX_FollowLine
+        Case "sxStart": SX_Start
+        Case "sxCheckPanel": SX_CheckPanel
+        Case "sxKNXChannels": SX_KNXChannels
+        Case "sxAddNode": SX_AddNode
+        Case "sxBalancePhases": SX_BalancePhases
+        Case "sxReplaceDevices": SX_ReplaceDevices
+        Case "sxComparePanels": SX_ComparePanels
+        Case "sxUpdateSet": SX_UpdateSet
+        Case "sxSummary": SX_Summary
+        Case "sxSetPDF": SX_SetPDF
         Case "sxSpec": SX_UpdateSpec
         Case "sxAccept": SX_AcceptChanges
         Case "sxGroup": SX_InsertGroup

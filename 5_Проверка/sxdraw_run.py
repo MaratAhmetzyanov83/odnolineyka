@@ -31,6 +31,7 @@ try:
     cmds = [
         f'(load "{lp(lsp)}")',
         '(defun sx:ask-go () T)',
+        '(defun sx:accept-update () T)',
         '(setq sx:xl (vlax-create-object "Excel.Application") sx:xl-created T)',
         f'(vlax-ldata-put "SX_Schema" "xls" "{lp(xls)}")',
         f'(vlax-ldata-put "SX_Schema" "panel" {ru(panel)})',

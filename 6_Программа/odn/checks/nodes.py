@@ -88,32 +88,18 @@ def lost_lines(prj):
                 yield Hit(1, f"линия {num} (узел {nid}) — её нет в книге (переименована или удалена)", p.id, num)
 
 
-def _root(n, ids):
-    seen = set()
-    while n.parent in ids and n.id not in seen:
-        seen.add(n.id)
-        n = ids[n.parent]
-    return n
-
-
 @rule("nodes.drawing", "Узел: на чертеже", G)
 def drawing(prj):
-    """SXDRAW v3.25: шина узла — от аппарата до последней линии; линии узла должны стоять подряд на одном листе.
-    Чертёж пока в один уровень: линии вложенных узлов встают на шину узла верхнего уровня."""
+    """Проверяем непрерывность шины каждого узла вместе со всеми его потомками."""
     for p in prj.panels():
-        ids = {n.id: n for n in p.nodes}
-        if not ids:
-            continue
-        roots = {}
-        for ln in p.lines:
-            if ln.node in ids:
-                roots.setdefault(_root(ids[ln.node], ids).id, []).append(ln)
-        for rid, lines in roots.items():
+        for node in p.nodes:
+            rid, numbers = node.id, set(node.lines_all)
+            lines = [ln for ln in p.lines if ln.number in numbers]
             sheets = {ln.scheme.sheet for ln in lines}
             places = [ln.scheme.place for ln in lines if ln.scheme.place is not None]
             if len(sheets) > 1:
-                yield Hit(1, f"узел {rid}: линии на разных листах схемы ({', '.join(str(s) for s in sorted(x or 0 for x in sheets))}) "
-                             f"— на чертеже шина узла будет на каждом листе отдельно", p.id, rid)
+                yield Hit(1, f"узел {rid}: линии на разных листах в книге ({', '.join(str(s) for s in sorted(x or 0 for x in sheets))}). "
+                             f"Проверьте разбивку командой SXPREVIEW.", p.id, rid)
             if places:
                 lo, hi = min(places), max(places)
                 mine = {ln.number for ln in lines}
@@ -122,7 +108,3 @@ def drawing(prj):
                 if strangers:
                     yield Hit(1, f"узел {rid}: между его линиями стоят чужие ({', '.join(strangers[:5])}) — поставьте линии узла "
                                  f"подряд, иначе на чертеже шина узла пройдёт над чужими", p.id, rid)
-        for n in p.nodes:
-            if n.level > 1:
-                yield Hit(1, f"узел {n.id} (уровень {n.level}): чертёж пока в один уровень — аппарат {n.designation} не рисуется, "
-                             f"его линии — на шине {_root(n, ids).id}", p.id, n.id)

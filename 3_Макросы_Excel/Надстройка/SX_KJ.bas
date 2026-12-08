@@ -3,7 +3,7 @@ Attribute VB_Name = "SX_KJ"
 ' DWG открывать не нужно: запись в фоне (ObjectDBX). Если DWG открыт в AutoCAD — правится и сохраняется открытый.
 ' В DWG одна таблица с разрывами: AutoCAD сам режет её на листы, программа добавляет или удаляет вкладки листов.
 ' Графы 9–13 (проложено, испытания, дата) заполняют в DWG вручную — при обновлении они сохраняются по маркировке.
-' После записи — отметка <книга>.kj.txt для программы «Объект» (КЖ актуален / устарел).
+' После записи — отметка <книга>.kj.txt для программы «Объект» (КЖ актуален / устарел) — на этом ПК, не на сервере.
 Option Explicit
 
 Private Const KJ_SHEET As String = "Кабельный_журнал"
@@ -15,6 +15,7 @@ Private Const NC As Long = 13
 Private Const MAN0 As Long = 8                  ' первая ручная графа (0 = маркировка)
 Private Const FONT_PFX As String = "{\fGOST 2.304 type A|b0|i0|c0;"
 
+Private kjCells As String
 Private kjErr As Long                           ' ячеек Excel с ошибкой (#Н/Д ...)
 Private kjNote As String                        ' замечания для итогового сообщения
 Private kjStamp As String                       ' полный путь к DWG штампа ("" — не менять)
@@ -35,9 +36,19 @@ Public Sub SX_KJStamp()
 End Sub
 
 ' Для проверки программой: путь DWG (и штампа) задан, окон нет (SX_SetQuiet). Возвращает итоговое сообщение.
-Public Function SX_KJTo(dwg As Variant, Optional stamp As Variant) As String
-    If IsMissing(stamp) Then KJ_Run CStr(dwg), False Else KJ_Run CStr(dwg), False, False, CStr(stamp)
+Public Function SX_KJTo(dwg As Variant, Optional stamp As Variant, Optional ByVal acad As Object = Nothing) As String
+    If IsMissing(stamp) Then KJ_Run CStr(dwg), False, False, "", acad Else KJ_Run CStr(dwg), False, False, CStr(stamp), acad
     SX_KJTo = SX_LastMsg
+End Function
+
+Public Function SX_KJReview(ByVal wb As Workbook) As String
+    Dim rows As Collection
+    kjErr = 0: kjNote = "": kjCells = ""
+    Set rows = ReadRows(wb.Worksheets(KJ_SHEET))
+    If rows.Count = 0 Then Err.Raise 5, , "Нет кабелей для выпуска. Проверьте столбец P листа «Кабельный_журнал»."
+    SX_KJReview = "Кабелей в КЖ — " & rows.Count & "."
+    If kjErr > 0 Then SX_KJReview = SX_KJReview & vbLf & "Ошибок Excel в КЖ — " & kjErr & ". Проверьте" & kjCells & ". При продолжении ошибки попадут в DWG."
+    If Len(kjNote) Then SX_KJReview = SX_KJReview & Left$(kjNote, 180)
 End Function
 
 Private Sub KSay(txt As String, Optional st As VbMsgBoxStyle = vbInformation)
@@ -55,8 +66,58 @@ Private Function Fso() As Object
     Set Fso = f
 End Function
 
+' ---------------------------------------------------------------- служебные файлы — на этом ПК
+' Файл «рядом с книгой» <папка>\<имя> лежит в %LOCALAPPDATA%\odnolineyka\<ключ папки>\<имя>. Ключ — последние 4 части
+' пути через "__" (без сервера и общей папки / буквы диска), :*?"<>| -> _, не длиннее 100 (хвост).
+' То же правило — localstore.py (программа «Объект») и sx:local (SX_Schema.lsp). Меняете здесь — меняйте и там.
+Private Function LocalKey(ByVal fld As String) As String
+    Dim a As Variant, parts As New Collection, i As Long, k As String, x As Variant, n0 As Long
+    fld = Replace(fld, "/", "\")
+    For Each x In Split(fld, "\")
+        If x <> "" Then parts.Add x
+    Next x
+    If Left(fld, 2) = "\\" Then
+        n0 = 3
+    ElseIf parts.Count > 0 Then
+        If Right(parts(1), 1) = ":" Then n0 = 2 Else n0 = 1
+    End If
+    If n0 = 0 Then n0 = 1
+    If parts.Count - 3 > n0 Then n0 = parts.Count - 3
+    For i = n0 To parts.Count
+        If k = "" Then k = parts(i) Else k = k & "__" & parts(i)
+    Next i
+    For Each a In Array(":", "*", "?", """", "<", ">", "|")
+        k = Replace(k, a, "_")
+    Next a
+    If Len(k) > 100 Then k = Right(k, 100)
+    If k = "" Then k = "_"
+    LocalKey = k
+End Function
+
+Private Function LocalRoot() As String
+    LocalRoot = Environ("ODN_LOCAL")
+    If LocalRoot = "" Then LocalRoot = Environ("LOCALAPPDATA") & "\odnolineyka"
+End Function
+
+' старый путь -> локальный; mk — создать папку (для записи)
+Private Function LocalFile(ByVal old As String, Optional mk As Boolean) As String
+    Dim d As String
+    d = LocalRoot() & "\" & LocalKey(Fso.GetParentFolderName(old))
+    If mk Then
+        If Not Fso.FolderExists(LocalRoot()) Then Fso.CreateFolder LocalRoot()
+        If Not Fso.FolderExists(d) Then Fso.CreateFolder d
+    End If
+    LocalFile = d & "\" & Fso.GetFileName(old)
+End Function
+
+' что читать: локальный, если есть; иначе старый (рядом с книгой), если есть
+Private Function LocalRead(ByVal old As String) As String
+    LocalRead = LocalFile(old)
+    If Not Fso.FileExists(LocalRead) And Fso.FileExists(old) Then LocalRead = old
+End Function
+
 ' ---------------------------------------------------------------- главная
-Private Sub KJ_Run(forced As String, ask As Boolean, Optional pickStamp As Boolean, Optional stamp As String)
+Private Sub KJ_Run(forced As String, ask As Boolean, Optional pickStamp As Boolean, Optional stamp As String, Optional ByVal acad As Object = Nothing)
     Dim wb As Workbook, ws As Worksheet, rows As Collection, dwg As String, tpl As String, msg As String
     Set wb = ActiveWorkbook
     If wb Is Nothing Then KSay "Откройте таблицу щита.", vbExclamation: Exit Sub
@@ -65,7 +126,7 @@ Private Sub KJ_Run(forced As String, ask As Boolean, Optional pickStamp As Boole
     On Error GoTo 0
     If ws Is Nothing Then KSay "В книге нет листа «" & KJ_SHEET & "».", vbExclamation: Exit Sub
 
-    kjErr = 0: kjNote = ""
+    kjErr = 0: kjNote = "": kjCells = ""
     Set rows = ReadRows(ws)
     If rows.Count = 0 Then KSay "На листе «" & KJ_SHEET & "» нет кабелей (столбец P пуст).", vbExclamation: Exit Sub
 
@@ -82,18 +143,18 @@ Private Sub KJ_Run(forced As String, ask As Boolean, Optional pickStamp As Boole
         KSay "Нет образца КЖ:" & vbLf & tpl, vbExclamation: Exit Sub
     End If
 
-    msg = WriteDwg(dwg, rows, tpl)
+    msg = WriteDwg(dwg, rows, tpl, acad)
     Application.StatusBar = False
     If Left(msg, 1) = "!" Then
         KSay Mid(msg, 2), vbExclamation
     Else
         KJ_Mark wb, dwg, rows
-        If kjErr > 0 Then kjNote = kjNote & vbLf & "Ячеек Excel с ошибкой (перенесены как есть): " & kjErr & "."
+        If kjErr > 0 Then kjNote = kjNote & vbLf & "Ячеек Excel с ошибкой (перенесены как есть): " & kjErr & "." & kjCells
         KSay msg & kjNote
     End If
 End Sub
 
-' Отметка для программы «Объект» (контроль актуальности КЖ): <книга>.kj.txt рядом с книгой, UTF-8.
+' Отметка для программы «Объект» (контроль актуальности КЖ): <книга>.kj.txt на этом ПК (LocalFile), UTF-8.
 ' Строки «ключ<Tab>значение»: DWG, AT (время записи), BOOK (дата файла книги), SAVED (1/0),
 ' ROW — графы 1–8 (по проекту) в том виде, в каком ушли в DWG. Программа сравнит их с листом по маркировке.
 Private Sub KJ_Mark(wb As Workbook, dwg As String, rows As Collection)
@@ -114,21 +175,21 @@ Private Sub KJ_Mark(wb As Workbook, dwg As String, rows As Collection)
         Next i
         st.WriteText s & vbCrLf
     Next a
-    st.SaveToFile Fso.BuildPath(wb.Path, Fso.GetBaseName(wb.Name) & ".kj.txt"), 2
+    st.SaveToFile LocalFile(Fso.BuildPath(wb.Path, Fso.GetBaseName(wb.Name) & ".kj.txt"), True), 2
     st.Close
     Exit Sub
 fail:
     kjNote = kjNote & vbLf & "Отметка для программы «Объект» не записана: " & Err.Description
 End Sub
 
-' Кабели, убранные из КЖ (окно «Объект» → «кабели КЖ…»): <книга>.kj.skip.txt рядом с книгой, UTF-8,
+' Кабели, убранные из КЖ (окно «Объект» → «кабели КЖ…»): <книга>.kj.skip.txt на этом ПК (LocalRead), UTF-8,
 ' маркировка в строке, «;» — комментарий. Ключ — маркировка без лишних пробелов.
 Private Function LoadSkip(wb As Workbook) As Object
     Dim d As Object, st As Object, fn As String, s As Variant
     Set d = CreateObject("Scripting.Dictionary")
     Set LoadSkip = d
     If wb.Path = "" Then Exit Function
-    fn = Fso.BuildPath(wb.Path, Fso.GetBaseName(wb.Name) & ".kj.skip.txt")
+    fn = LocalRead(Fso.BuildPath(wb.Path, Fso.GetBaseName(wb.Name) & ".kj.skip.txt"))
     If Not Fso.FileExists(fn) Then Exit Function
     On Error GoTo fail
     Set st = CreateObject("ADODB.Stream")
@@ -180,6 +241,7 @@ End Function
 Private Function CellText(v As Variant, c As Range) As String
     If IsError(v) Then
         kjErr = kjErr + 1
+        If kjErr <= 10 Then kjCells = kjCells & " " & c.Address(False, False)
         CellText = c.Text
     ElseIf IsEmpty(v) Then
         CellText = ""
@@ -327,12 +389,13 @@ Private Function AcadApp(started As Boolean) As Object
     Set AcadApp = app
 End Function
 
-' Возвращает итоговое сообщение; ошибка — с "!" в начале. Старый DWG -> *.bak рядом.
-Private Function WriteDwg(dwg As String, rows As Collection, tpl As String) As String
+' Возвращает итоговое сообщение; ошибка — с "!" в начале. Старый DWG -> *.bak на этом ПК (LocalFile).
+Private Function WriteDwg(dwg As String, rows As Collection, tpl As String, ByVal selectedApp As Object) As String
     Dim app As Object, started As Boolean, db As Object, doc As Object, i As Long
     Dim src As String, tmp As String, info As String, stage As String, bak As String
     Application.StatusBar = "Кабельный журнал: подключаюсь к AutoCAD..."
-    Set app = AcadApp(started)
+    Set app = selectedApp
+    If app Is Nothing Then Set app = AcadApp(started)
     If app Is Nothing Then WriteDwg = "!AutoCAD не найден. Нужен установленный AutoCAD.": Exit Function
 
     On Error GoTo fail
@@ -365,7 +428,7 @@ Private Function WriteDwg(dwg As String, rows As Collection, tpl As String) As S
         tmp = Fso.GetSpecialFolder(2) & "\sx_kj_" & Format(Now, "yymmdd_hhnnss") & ".dwg"
         db.SaveAs tmp
         Set db = Nothing
-        bak = Left(dwg, Len(dwg) - 4) & ".bak"
+        bak = LocalFile(Left(dwg, Len(dwg) - 4) & ".bak", True)
         If Fso.FileExists(dwg) Then
             stage = "заменить DWG (файл занят? закройте его у себя и у коллег)"
             Fso.CopyFile dwg, tmp & ".old", True
@@ -541,7 +604,7 @@ Private Function BuildKJ(db As Object, rows As Collection, tpl As String, app As
     If kept > 0 Then BuildKJ = BuildKJ & vbLf & "Ручные графы из DWG сохранены: " & kept & "."
     If k > 0 Then BuildKJ = BuildKJ & vbLf & "Добавлено листов: " & k & "."
     If k < 0 Then BuildKJ = BuildKJ & vbLf & "Удалено листов: " & -k & "."
-    If nLost > 0 Then BuildKJ = BuildKJ & vbLf & "Нет в Excel, ручные данные остались в .bak:" & lost & IIf(nLost > 10, " ...", "")
+    If nLost > 0 Then BuildKJ = BuildKJ & vbLf & "Нет в Excel, ручные данные остались в .bak (на этом ПК, %LOCALAPPDATA%\odnolineyka):" & lost & IIf(nLost > 10, " ...", "")
     Exit Function
 bad:
     Err.Raise Err.Number, , Err.Description & " [стр. " & Erl & ", " & i & ":" & j & "]"

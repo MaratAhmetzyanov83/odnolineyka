@@ -10,30 +10,41 @@ cp_main : dialog {
   : boxed_column {
     label = "Размещение модульных аппаратов по рядам";
     : row {
-      : edit_box { key = "nrows"; label = "Рядов (0 — авто):"; edit_width = 5; }
+      : edit_box { key = "nrows"; label = "Мин. рядов (0 — авто):"; edit_width = 5; }
       : edit_box { key = "slots"; label = "Модулей в ряду:"; edit_width = 5; }
     }
     : row {
       : edit_box { key = "pitch"; label = "Шаг модуля, мм:"; edit_width = 5; }
-      : edit_box { key = "reserve"; label = "Свободное место, %:"; edit_width = 5; }
+      : edit_box { key = "reserve"; label = "Резерв каждой рейки, %:"; edit_width = 5; }
     }
-    : edit_box { key = "railpitch"; label = "Межосевое расстояние DIN-реек, мм:"; edit_width = 6; }
-    : edit_box { key = "devh"; label = "Минимальная высота аппаратов, мм:"; edit_width = 6; }
-    : text { label = "Шаг между осями одинаковый для рядов аппаратов и клемм."; }
-    : edit_box { key = "textheight"; label = "Высота подписей аппаратов, мм:"; edit_width = 6; }
-    : edit_box { key = "xttextheight"; label = "Высота подписей клемм, мм:"; edit_width = 6; }
+    : row {
+      : edit_box { key = "railpitch"; label = "Шаг DIN-реек, мм:"; edit_width = 6; }
+      : edit_box { key = "devh"; label = "Мин. высота, мм:"; edit_width = 6; }
+    }
+    : row {
+      : edit_box { key = "textheight"; label = "Подписи аппаратов, мм:"; edit_width = 6; }
+      : edit_box { key = "xttextheight"; label = "Подписи клемм, мм:"; edit_width = 6; }
+    }
+    : edit_box { key = "xtstart"; label = "Первый номер XT для пустых ячеек P:"; edit_width = 6; }
   }
   : boxed_column {
     label = "Сборка щита";
     : row {
-      : toggle { key = "comb"; label = "Фазы L1-L2-L3 и гребёнки, провода"; }
+      : toggle { key = "comb"; label = "Фазы L1-L2-L3 и гребёнки"; }
       : toggle { key = "dense"; label = "Плотная раскладка"; }
     }
     : row {
       : toggle { key = "npe"; label = "Кросс-модуль N и PE"; }
       : toggle { key = "excel"; label = "Записать в Excel (лист «Сборка_щита»)"; }
     }
-    : toggle { key = "rails"; label = "Рисовать DIN-рейки и корпус"; }
+    : row {
+      : toggle { key = "rails"; label = "DIN-рейки и корпус"; }
+      : toggle { key = "wiring"; label = "Рассчитать провода и сборку"; }
+    }
+    : row {
+      : toggle { key = "control"; label = "Учесть КМ и каналы модулей"; }
+      : edit_box { key = "ctrlsec"; label = "Катушка КМ, мм2 (до 2,5):"; edit_width = 6; }
+    }
     : edit_box { key = "case"; label = "Корпус: артикул (пусто — подбор, «-» — без корпуса):"; edit_width = 16; }
     : edit_box { key = "caseseries"; label = "Серия для подбора (ST, STE, CQE N, RAM Base, FRAME; пусто — все):"; edit_width = 12; }
   }

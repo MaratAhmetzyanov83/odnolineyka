@@ -108,7 +108,9 @@ class TestNodes(unittest.TestCase):
         self.assertIn("(LINE (1065 1056) (76 46 49) (1059 49))", text)                     # L.1 -> корень У1
         self.assertEqual(sum(r.startswith("(LINE") for r in rows), 3)
         hits = {(i.rule, i.line) for i in self.prj.issues}
-        self.assertIn(("nodes.drawing", "У2"), hits)                                       # уровень 2 — плоско
+        self.assertNotIn(("nodes.drawing", "У2"), hits)
+        self.assertIn("(BRANCH (1065 1056) (76 46 49) (1059 50))", rows)                # L.1 -> У2
+        self.assertEqual(sum(r.startswith("(BRANCH") for r in rows), 1)
         self.op(op="delete_node", id="У2"); self.op(op="delete_node", id="У1")
         self.assertFalse(os.path.isfile(path))                                             # узлов нет — файла нет
 
@@ -118,6 +120,15 @@ class TestNodes(unittest.TestCase):
         self.op(op="add_node", kind="УЗО", lines=["R.1", "L.1"])                          # места 1 и 3, между — R.2
         msg = [i.text for i in self.prj.issues if i.rule == "nodes.drawing"]
         self.assertTrue(any("R.2" in m for m in msg), msg)
+
+    def test_nested_bus(self):
+        for i, ln in enumerate(self.prj.panel(P).lines):
+            ln.scheme.place, ln.scheme.sheet = i + 1, 1
+        self.op(op="add_node", kind="УЗО", lines=["R.2"])
+        self.op(op="add_node", kind="Автомат", parent="У1", lines=["R.1", "L.1"])
+        hits = {(i.rule, i.line) for i in self.prj.issues}
+        self.assertIn(("nodes.drawing", "У2"), hits)
+        self.assertNotIn(("nodes.drawing", "У1"), hits)
 
     def test_parse(self):
         self.assertEqual([text_in(t) for t in ("УЗО 2P 40А 30мА", "1P C16А", "QS 3P 63A", "2P С25А 30мА", "x")],

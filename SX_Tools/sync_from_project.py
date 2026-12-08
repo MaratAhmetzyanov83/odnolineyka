@@ -8,14 +8,14 @@ src = proj / "2_AutoCAD"
 cad = here / "CAD"
 
 lisp = {
-    "Однолинейка": ["SX_Schema.lsp", "SX_Schema.dcl"],
+    "Однолинейка": ["SX_Schema.lsp", "SX_Schema.dcl", "SX_Set.lsp", "SX_Details.lsp", "SX_Details.dcl"],
     "Компоновка": ["SX_Panel.lsp", "SX_Panel.dcl", "SX_Корпуса.csv"],
     "Длины_трасс": ["DLN.lsp"],
     "Блоки": ["SX_Каталог.lsp", "Каталог_блоков.csv", "Размеры_для_проверки.csv",
               "SX_База_блоков.dwg", "02_Однолинейка.dwg", "SX_Компоновка_пользовательские.dwg"],
 }
 tools = {"Кабельный_журнал": [("CableJournal_1.4.exe", "CableJournal.exe"), ("КЖ_шаблон.dwg", "КЖ_шаблон.dwg")]}
-docs = ["Программа_SXDRAW.md", "Компоновка_щита.md", "Кабельный_журнал.md", "База_блоков_компоновки.md",
+docs = ["Типовые_узлы.md", "Проверка_компоновки.md", "Программа_SXDRAW.md", "Компоновка_щита.md", "Кабельный_журнал.md", "База_блоков_компоновки.md",
         "Как_заполнять_строки.md", "Категории_режимы_ИБП.md", "Спецификация_и_изменения.md", "Надстройка_на_ленте.md"]
 
 n = 0
@@ -35,4 +35,9 @@ for d, files in tools.items():
         cp(src / d / a, here / "Tools" / b)
 for f in docs:
     cp(proj / "4_Инструкции" / f, here / "Docs" / f)
+cp(proj / "3_Макросы_Excel/Надстройка/Проектирование.md", here / "Docs/Проектирование.md")
+cp(src / "Однолинейка/SX_Схема_3.31.md", here / "Docs/SX_Схема_3.31.md")
+guide = (proj / "4_Инструкции/Выпуск_комплекта.md").read_text(encoding="utf-8-sig")
+guide = guide.replace("../3_Макросы_Excel/Надстройка/", "").replace("../2_AutoCAD/Однолинейка/", "")
+(here / "Docs/Выпуск_комплекта.md").write_text(guide, encoding="utf-8")
 print("Обновлено файлов:", n)

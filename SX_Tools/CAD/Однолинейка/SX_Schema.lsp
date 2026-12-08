@@ -1,10 +1,13 @@
 ;;; ============================================================================
-;;;  SX_Schema.lsp  v3.28 —  однолинейная схема из Excel на ВАШИХ блоках
+;;;  SX_Schema.lsp  v3.31 —  однолинейная схема из Excel на ВАШИХ блоках
 ;;;
 ;;;  Команды:
 ;;;    SXDRAW    — окно: файл Excel, лист «Однолинейка», щит, точка вставки,
 ;;;                библиотека блоков (DWG) -> строит схему целиком.
 ;;;    SXUPDATE  — перестроить щит целиком по сохранённым в чертеже настройкам.
+;;;    SXPREVIEW — проверить и подсветить отличия от последнего полного построения.
+;;;    SXPAGINATE — режим разбивки на листы Auto / Fixed и число мест.
+;;;    SXCHANGES — повторить временную подсветку последнего обновления.
 ;;;    SXUPDSEL  — перестроить только выделенные места (столбцы) схемы: выберите
 ;;;                любые объекты нужных мест; связанные автоматы групп и модули
 ;;;                перерисуются вместе с ними; итоги щита обновляются всегда.
@@ -32,7 +35,7 @@
 ;;; ============================================================================
 
 (vl-load-com)
-(setq sx:ver "v3.30")
+(setq sx:ver "v3.31")
 
 
 ;;; ---------------------------------------------------------------- настройки
@@ -73,6 +76,16 @@
       sx:vDsOut 72.16                 ; верх вывода точки РЕ
       sx:vKupTop 71.35 sx:vKupIns 68.23 sx:kupSc 1.66 sx:kupDx 0.03)   ; блок «_КУП»: верх, вставка, масштаб (поворот 90°)
 (setq sx:xtb sx:vXTbot)   ; низ клеммы текущей строки (у двухуровневой клеммы выше на 2 мм)
+;;; v3.28: узел «общий кабель -> распределительная коробка -> свои УГО» (N = «к», BG = "K"), образец 02_Однолинейка
+;;; (объект 165, ЩР-1, сервоприводы отопления). Уровни — мм от низа таблицы.
+;;; Коробка — в нижней части ячейки кабеля (75..105), низ рамки на линии таблицы 75; УГО на обычном месте.
+(setq sx:bxFan 84.6       ; разводка от общего кабеля к клеммам коробки (фаски 2 мм)
+      sx:bxBot 75.0 sx:bxTop 88.0 sx:bxDx 10.0     ; рамка коробки: низ, верх, отступ от крайних мест
+      sx:bxXT 79.6        ; верх клеммы коробки (блок SX_XTC, кружок 2 мм)
+      sx:bxTxtDx 15.0 sx:bxTxtV 85.4 sx:bxTxtH 2.0  ; подпись коробки: от первого места, низ строки, высота
+      sx:bxUgoDv 0.0      ; сдвиг УГО под коробкой (0 — обычное место)
+      sx:ugoDv 0.0)       ; текущий сдвиг УГО (только внутри sx:draw-box)
+(setq sx:bxTxt nil)       ; подпись коробки; nil — «Коробка распределительная» (sx:box-txt)
 ;;; ввод: геометрия кабельной петли и отступ щита из образца 09.10.2026.
 ;;; Питающий щит слева — пользовательские блоки, его аппарат не выводится из QF ввода.
 (setq sx:inDx 80.0 sx:inLow 71.70 sx:inFeed 159.66 sx:inLeft 45.93 sx:inBus 6.63)
@@ -157,7 +170,78 @@
 (defun sx:i (rec) (car rec))
 (defun sx:xr (rec) (nth 3 rec))   ; Excel row number of the record
 (defun sx:is1 (rec col) (= (sx:n (sx:c rec col)) 1))
-(defun sx:sheet (i) (/ i *sx-sheet*))
+;;; Разбивка без изменения номера места Excel. Ключи XData по-прежнему используют i.
+;;; sx:breaks = (первое место . накопленный сдвиг), от последнего к первому.
+(defun sx:slot (i / hit)
+  (if (setq hit (vl-some '(lambda (p) (if (>= i (car p)) p)) sx:breaks))
+    (+ i (cdr hit)) i))
+(defun sx:sheet (i) (/ (sx:slot i) *sx-sheet*))
+(defun sx:layout-row (d)
+  (cons (sx:i d) (cons (* (+ 0.5 (sx:slot (sx:i d))) *sx-step*) (cddr d))))
+(defun sx:span-add (key i spans / a)
+  (if (setq a (assoc key spans))
+    (subst (list key (min (cadr a) i) (max (caddr a) i)) a spans)
+    (cons (list key i i) spans)))
+(defun sx:page-cut (start limit spans / end moved span)
+  (setq end limit moved T)
+  (while (and moved (> end start))
+    (setq moved nil)
+    (foreach span spans
+      (if (and (> (cadr span) start) (< (cadr span) end) (>= (caddr span) end))
+        (setq moved T end (cadr span)))))
+  end)
+(defun sx:page-plan (recs / soft hard prev d i gid nd k spans maxpos start limit end delta cuts mkey mid)
+  (setq start 0 delta 0 maxpos -1)
+  (foreach d recs
+    (setq i (sx:i d) maxpos (max i maxpos))
+    (if (sx:is1 d sx:cDraw)
+      (progn
+        (foreach k (list sx:cGrp sx:cQFown)
+          (if (sx:has d k)
+            (setq soft (sx:span-add (strcat "G|" (sx:s (sx:c d k))) i soft))))
+        (if (sx:has d sx:cMod)
+          (progn
+            (if (/= mid (sx:s (sx:c d sx:cMod)))
+              (setq mid (sx:s (sx:c d sx:cMod)) mkey (strcat "M|" (itoa i))))
+            (setq soft (sx:span-add mkey i soft)))
+          (if (sx:content-p d) (setq mid nil)))
+        (foreach nd (sx:node-chain (sx:node-of d))
+          (setq soft (sx:span-add (strcat "N|" nd) i soft)))
+        (if (sx:kma-p d) (setq hard (cons (list "KM" i (+ i 2)) hard)))
+        (if (sx:feed-p d) (setq hard (cons (list "IN" i (1+ i)) hard)))
+        (if (and prev (or (sx:box-k-p d) (sx:is1 d sx:cJoin) (= (sx:s (sx:c d sx:cChT)) "=")))
+          (setq hard (cons (list "XT" prev i) hard)))
+        (if (sx:content-p d) (setq prev i)))))
+  (setq spans (append hard (vl-remove-if '(lambda (a) (>= (- (caddr a) (cadr a)) *sx-sheet*)) soft)))
+  (while (<= (setq limit (+ start *sx-sheet*)) maxpos)
+    (setq end (sx:page-cut start limit spans))
+    ;; Длинную группу можно продолжить стрелками. Общий кабель и узел КМ важнее.
+    (if (vl-some '(lambda (a) (and (>= (caddr a) end) (< (cadr a) end))) hard)
+      (setq end (sx:page-cut start limit hard)))
+    (if (< end limit)
+      (setq delta (+ delta (- limit end)) cuts (cons (cons end delta) cuts)))
+    (setq start end))
+  cuts)
+(defun sx:page-load (upd / opts)
+  (setq opts (vlax-ldata-get "SX_Schema" "pages")
+        sx:breaks (vlax-ldata-get "SX_Schema" "breaks")
+        sx:auto (if opts (= (car opts) 1) (not upd)))
+  (if opts (setq *sx-sheet* (cadr opts) *sx-step* (caddr opts))))
+(defun sx:page-params () (list (if sx:auto 1 0) *sx-sheet* *sx-step*))
+(defun c:SXPAGINATE ( / mode cap)
+  (sx:page-load (vlax-ldata-get "SX_Schema" "xls"))
+  (initget "Auto Fixed")
+  (setq mode (getkword (strcat "\n" (sx:ru '(1056 1072 1079 1073 1080 1074 1082 1072 32 1087 1086 32 1075 1088 1091 1087 1087 1072 1084 32 1080 1083 1080 32 1089 1090 1088 1086 1075 1086 32 1087 1086 32 1084 1077 1089 1090 1072 1084)) " [Auto/Fixed] <"
+                            (if sx:auto "Auto" "Fixed") ">: ")))
+  (initget 6)
+  (setq cap (getint (strcat "\n" (sx:ru '(1052 1077 1089 1090 32 1085 1072 32 1083 1080 1089 1090 1077)) " <" (itoa *sx-sheet*) ">: ")))
+  (if mode (setq sx:auto (= mode "Auto")))
+  (if cap (setq *sx-sheet* cap))
+  (vlax-ldata-put "SX_Schema" "pages" (sx:page-params))
+  (princ (strcat "\n" (sx:ru '(1053 1072 1089 1090 1088 1086 1081 1082 1080 32 1089 1086 1093 1088 1072 1085 1077 1085 1099 46 32 1055 1088 1086 1074 1077 1088 1100 1090 1077 32 1088 1072 1079 1073 1080 1077 1085 1080 1077 32 1082 1086 1084 1072 1085 1076 1086 1081 32 83 88 80 82 69 86 73 69 87 46 32 1044 1083 1103 32 1087 1088 1080 1084 1077 1085 1077 1085 1080 1103 32 1074 1099 1087 1086 1083 1085 1080 1090 1077 32 83 88 85 80 68 65 84 69 32 1080 1083 1080 32 83 88 68 82 65 87 46))))
+  (princ))
+
+
 (defun sx:nth0 (k lst) (if (and lst (< k (length lst))) (nth k lst) ""))
 (defun sx:has (rec col) (/= (sx:s (sx:c rec col)) ""))
 
@@ -337,6 +421,16 @@
                    (cons 50 sx:ang) (cons 7 sx:style)))))
 
 
+;;; Текст по фактической ширине шрифта, с сохранением строки целиком.
+(defun sx:text-fit (u v h s lay width / data box len)
+  (if (and (> width 0.1) (/= (sx:s s) ""))
+    (progn
+      (setq data (list '(0 . "TEXT") (cons 8 lay) (cons 10 (sx:pt u v)) (cons 40 h)
+                       (cons 1 (sx:gost (sx:s s))) (cons 50 sx:ang) (cons 7 sx:style))
+            box (textbox data)
+            len (if box (- (caadr box) (caar box)) (* h 0.8 (strlen (sx:s s)))))
+      (if (> len width) (setq data (append data (list (cons 41 (max 0.01 (/ width len)))))))
+      (entmake data))))
 ;;; ---------------------------------------------------------------- вставка блоков
 ;;; вставка с атрибутами по ТЕГАМ: pairs = (("TAG" . "value") ...)
 (defun sx:ins (name u v pairs lay / ob tag val)
@@ -435,6 +529,8 @@
       (setq k 0 atts (vlax-invoke ob 'GetAttributes))
       (foreach a atts
         (if (< k (length vals)) (vla-put-textstring a (sx:s (nth k vals))))
+        (if (and (/= (vla-get-textstring a) "") (member name (list sx:bQF "SX_QF" "SX_QS" "SX_PSB" "SX_PSU" "SX_PSK" "SX_DEV")))
+          (sx:attfit a (max 3.0 (- (* 0.5 *sx-step*) 1.3))))
         (setq k (1+ k)))))
   ob)
 
@@ -598,7 +694,7 @@
   ;; аппараты: (код блок масштаб вставка-сверху? высота)
   (setq sx:devs
     (list (list "T"  sx:bT  1.0 T   13.8)
-          (list "PS" "SX_PSU" 1.0 T 12.0)
+          (list "PS" "SX_PSB" 1.0 T 13.75)   ; v3.28: два круга, как ваш блок «БП»; подпись — из ячейки
           (list "PK" "SX_PSK" 1.0 T 12.0)
           (list "DIM" "SX_DIM4" 1.0 T 12.0)
           (list "MK" sx:bMK 0.6111 T 9.35)
@@ -655,6 +751,10 @@
           (bL 0.0 14.96 3.69 8.57) (bL 0.0 17.84 0.0 14.96) (bC 0.0 18.84 1.0) (bL 1.1 19.4 -1.1 18.28)
           (bL 0.0 19.84 0.0 23.7) (bT 1.82 17.78 2.5 "IN" "L" 0.0) (bT 1.82 3.8 2.5 "OUT" "L" 0.0)
           (bAtt "CH" -0.6 11.02 2.5 "R" 0.0 nil)) force)
+  (sx:defblock "SX_HBIN"
+    (list (bC 0.0 0.0 1.0) (bL 1.1 -0.56 -1.1 0.56) (bT 1.65 -0.9 2.1 "IN" "L" 0.0)) force)
+  (sx:defblock "SX_HBOUT"
+    (list (bC 0.0 0.0 1.0) (bL 1.1 -0.56 -1.1 0.56) (bT 1.65 -0.9 2.1 "OUT" "L" 0.0)) force)
   ;; заменители (если вашего блока нет ни в чертеже, ни в библиотеке)
   (sx:defblock "SX_QF"
     (list (bL -0.8 -37.1 0.8 -35.5) (bL -0.8 -35.5 0.8 -37.1) (bL 0.0 -45.0 -3.8 -36.9) (bL 0.0 -45.0 0.0 -54.3)
@@ -677,6 +777,12 @@
                                (list (bT 0.0 6.85 2.0 "=" "M" 0.0) (bAtt "N" -4.8 8.3 2.5 "L" 0.0 nil))) force)
   ;; блок питания (ГОСТ 2.721: преобразователь ~/=), БП KNX, диммер 4-канальный: вставка сверху, высота 12
   (sx:defblock "SX_PSU" (sx:conv-ents nil) force)
+  ;; v3.28: блок питания — геометрия вашего блока «БП» (два круга r 2.5, выводы 2.5), вставка сверху, высота 13.75.
+  ;; Три строки подписи — атрибуты (POS «PS1», W «150 W», V «24 V»), выравнивание вправо. Линии — ПоБлоку (sx:red).
+  (sx:defblock "SX_PSB" (list (bLc 0.0 0.0 0.0 -2.5 0) (bCc 0.0 -5.0 2.5 0) (bCc 0.0 -8.75 2.5 0)
+                              (bLc 0.0 -11.25 0.0 -13.75 0)
+                              (bAtt "POS" -3.4 -5.48 2.5 "R" 0.0 nil) (bAtt "W" -3.4 -9.14 2.5 "R" 0.0 nil)
+                              (bAtt "V" -3.4 -12.91 2.5 "R" 0.0 nil)) force)
   (sx:defblock "SX_PSK" (append (sx:conv-ents nil) (list (bT 5.6 -6.9 2.0 "KNX" nil 0.0))) force)
   (sx:defblock "SX_DIM4" (sx:conv-ents T) force)
   (sx:defblock "SX_MKX" (append (list (bL 0.0 0.0 0.0 -3.0) (bL 0.0 -12.3 0.0 -15.3)) (bR -2.0 -12.3 2.0 -3.0)
@@ -892,13 +998,17 @@
            (setq sx:xl nil sx:xl-created nil sx:wb nil sx:wb-opened nil sx:sheets nil)))
   (if (null sx:xl)
     (progn
-      (setq xl (vl-catch-all-apply 'vlax-get-object (list "Excel.Application")))
+      (if (not sx:batch) (setq xl (vl-catch-all-apply 'vlax-get-object (list "Excel.Application"))))
       (if (and xl (not (vl-catch-all-error-p xl)) (not (sx:xl-visible xl)))
         (progn (sx:log "Excel: running instance is hidden (script) - skip")
                (sx:rel xl) (setq xl nil)))
       (if (or (null xl) (vl-catch-all-error-p xl))
         (setq xl (vlax-create-object "Excel.Application") sx:xl-created T))
-      (setq sx:xl xl)))
+      (setq sx:xl xl)
+      (if (and sx:batch sx:xl-created)
+        (progn
+          (vlax-put-property xl 'DisplayAlerts :vlax-false)
+          (vlax-put-property xl 'AutomationSecurity 3)))))
   sx:xl)
 
 ;;; освободить COM-объект (не бросает ошибку)
@@ -1215,8 +1325,10 @@
   (foreach k keys
     (if (and (wcmatch k "S|*") (not (member (sx:key-n k) sl)))
       (progn
-        (setq sl (cons (sx:key-n k) sl) i (* (sx:key-n k) *sx-sheet*))
-        (repeat *sx-sheet* (if (not (member i pl)) (setq pl (cons i pl))) (setq i (1+ i))))))
+        (setq sl (cons (sx:key-n k) sl))
+        (foreach d (append (if recs recs draw) (if oldstate (nth 3 oldstate)))
+          (if (and (= (sx:sheet (sx:i d)) (sx:key-n k)) (not (member (sx:i d) pl)))
+            (setq pl (cons (sx:i d) pl)))))))
   (foreach k keys
     (cond ((wcmatch k "T|*,R|*,G|*") (if (not (member (sx:key-n k) pl)) (setq pl (cons (sx:key-n k) pl))))
           ((wcmatch k "M|*")
@@ -1224,6 +1336,10 @@
            (foreach d draw
              (if (and (= (sx:modkey d) (substr k 3)) (not (member (sx:i d) pl))) (setq pl (cons (sx:i d) pl)))))))
   (foreach k keys (if (and (wcmatch k "G|*") (not (member (sx:key-n k) gl))) (setq gl (cons (sx:key-n k) gl))))
+  (foreach d draw
+    (if (and (member (sx:i d) pl) (setq mk (sx:modkey d)) (not (member mk ml))) (setq ml (cons mk ml))))
+  (foreach d draw
+    (if (and (member (sx:modkey d) ml) (not (member (sx:i d) pl))) (setq pl (cons (sx:i d) pl))))
   ;; автомат группы и модуль перерисовываются, если затронуто любое их место
   (foreach d draw
     (if (member (sx:i d) pl)
@@ -1469,7 +1585,7 @@
       (setq k (sslength ss))
       (repeat k
         (setq e (ssname ss (setq k (1- k))) data (sx:mark-data e))
-        (if (or legacy data) (sx:erase-managed e data))))))
+        (if (or legacy (and data (or (not sx:clear-panel) (= sx:clear-panel (car data))))) (sx:erase-managed e data))))))
 
 (defun c:SXCLEAR ( / sx:retained) (sx:mark-legacy-copies) (sx:clear) (princ))
 
@@ -1477,14 +1593,27 @@
 (defun sx:content-p (d)
   (or (sx:has d sx:cQFown) (sx:c d sx:cCh) (sx:is1 d sx:cXT)))
 
+(defun sx:page-blanks ( / brk prev delta start n)
+  (setq prev 0)
+  (foreach brk (reverse sx:breaks)
+    (setq delta (- (cdr brk) prev) start (+ (car brk) prev) n (/ start *sx-sheet*))
+    (if (sx:wantS n)
+      (sx:ttry (strcat "S|" (itoa n))
+        (function (lambda ()
+          (repeat delta
+            (sx:ins "SX_TCOL" (* (+ start 0.5) *sx-step*) 0.0 nil sx:TB)
+            (setq start (1+ start)))))
+        "automatic page padding"))
+    (setq prev (cdr brk))))
 (defun sx:draw-table (recs / nm cab k kn kk ln cur)
+  (sx:page-blanks)
   (if (and (sx:wantS 0) (sx:blk-p sx:bHEAD))
     (sx:ttry "H" (function (lambda () (sx:insv sx:bHEAD sx:vHeadDx 0.0 1.0 0.0 nil sx:TB))) "head"))
   (foreach d recs
    (if (sx:wantP (sx:i d))
    (sx:ttry (strcat "T|" (itoa (sx:i d))) (function (lambda ()
     (setq nm (sx:wrap (sx:s (sx:c d sx:cName)) 20 3)
-          cab (sx:s (sx:c d sx:cCab))
+          cab (if (sx:box-k-p d) "" (sx:s (sx:c d sx:cCab)))   ; v3.28: место «к» — в общем кабеле узла
           k (vl-string-search " L=" cab))
     (if (= (length nm) 1) (setq nm (list "" (car nm))))
     (setq nm (list (sx:nth0 0 nm) (sx:nth0 1 nm) (sx:nth0 2 nm))
@@ -1540,7 +1669,7 @@
               q (car (vl-remove-if-not '(lambda (d) (and (sx:feed-p d) (sx:is1 d sx:cBus2))) onsheet))
               bus2us (if q (- (nth 3 (sx:feed-geo q draw)) 5.0)))
         (sx:bus busus ue sx:vBusL sx:vBusN "L1,L2,L3")
-        (sx:text (+ xr 1.0) (+ sx:vTop 1.5) 2.5 panel sx:T)
+        (sx:text-fit (+ xr 1.0) (+ sx:vTop 1.5) 2.5 panel sx:T (- ue xr 3.0))
         (sx:line xr sx:vTop (- ue 2) sx:vTop sx:B)
         (sx:line xr sx:vTop xr notch sx:B)
         (sx:line left notch xr notch sx:B)
@@ -1551,19 +1680,15 @@
               left (if input (- (sx:u input) sx:inLeft) (+ us 2.0))
               busus (if input (+ left sx:inBus -5.0) us) bus2us nil)
         (sx:bus busus ue sx:vBusL sx:vBusN "L1,L2,L3")
-        (sx:text left (+ sx:vTop 1.5) 2.5 panel sx:T)
+        (sx:text-fit left (+ sx:vTop 1.5) 2.5 panel sx:T (- ue left 2.0))
         (sx:line left sx:vTop (- ue 2) sx:vTop sx:B)
         (sx:line left sx:vBottom (- ue 2) sx:vBottom sx:B)   ; граница щита снизу
         (if input (sx:line left sx:vTop left sx:vBottom sx:B))))
     (setq b2 (mapcar '(lambda (d) (list (sx:s (sx:c d sx:cBusName)) (sx:u d)))
-                     (vl-remove-if-not '(lambda (d) (and (sx:has d sx:cQFown) (sx:is1 d sx:cBus2))) onsheet)))
+                     (vl-remove-if-not '(lambda (d) (and (sx:has d sx:cQFown) (sx:is1 d sx:cBus2) (not (sx:node-of d)))) onsheet)))
     ;; узел КМ на листе: его шина начинается от силового контакта (третий элемент T)
     (foreach d onsheet
       (if (and (sx:kma-p d) (sx:has d sx:cQFown)) (setq b2 (cons (list (sx:kma-name d) (sx:kma-x d) T) b2))))
-    ;; v3.25: узлы каскада (программа «Объект») — шина от аппарата узла до последней линии узла
-    (foreach nd sx:nodes
-      (if (and (= (nth 5 nd) 1) (setq sp (sx:node-span (car nd) onsheet)))
-        (setq b2 (cons (list (car nd) (sx:node-x sp) T (+ (cadr sp) (* 0.5 *sx-step*) -1.0)) b2))))
     ;; вторые шины — до конца листа; если на листе несколько разных, каждая до начала следующей
     (setq segs '())
     (foreach sg (vl-sort b2 '(lambda (a b) (< (cadr a) (cadr b))))
@@ -1580,11 +1705,9 @@
                     (t ue))
               sx:vBus2L sx:vBus2N
               (cond ((sx:kma-find (car sg) draw) (strcat "L1,L2,L3 (" (car sg) ")"))
-                    ((setq nd (sx:node-find (car sg)))
-                     (strcat (if (= (nth 6 nd) 3) "L1,L2,L3" "L") " (" (car sg) ")"))
                     (t (car sg))))
-      (if (and (setq nd (sx:node-find (car sg))) (caddr sg)) (sx:draw-node nd (+ (cadr sg) 0.0)))
       (setq k (1+ k)))
+    (sx:node-buses onsheet draw us ue)
     ;; шина PE — одна на уровне sx:vPE: для клемм и для линий ДСУП
     (if (vl-some '(lambda (d) (or (sx:is1 d sx:cXT) (sx:dsup-p d))) onsheet)
       (sx:line (if input (+ left 7.0) (+ us 3)) sx:vPE (- ue 1) sx:vPE sx:PE))))
@@ -1630,7 +1753,9 @@
        (cond ((wcmatch (strcase tk) "*W") (setq w (sx:digits tk)))
              ((wcmatch (strcase tk) "*V") (setq v (sx:digits tk)))))
      (setq n (list (itoa sx:tcount) w v)))
-    ((member (car dv) '("PS" "PK"))
+    ((= (car dv) "PS")
+     (setq sx:pcount (1+ sx:pcount) n (sx:ps-label (cadr dv) (strcat "PS" (itoa sx:pcount)))))
+    ((= (car dv) "PK")
      (setq sx:pcount (1+ sx:pcount) n (list (strcat "PS" (itoa sx:pcount)) (cadr dv))))
     ((= (car dv) "DIM")
      (setq sx:dcount (1+ sx:dcount) n (list (strcat "A" (itoa sx:dcount)) (cadr dv))))
@@ -1639,16 +1764,49 @@
     (setq blk (cdr (assoc blk (list (cons sx:bT "SX_T") (cons sx:bPS "SX_PS") (cons sx:bMK "SX_MKX")
                                     (cons "SX_KM" "SX_KM") (cons "SX_DEV" "SX_DEV"))))))
   (setq ob (sx:insv blk x (if (nth 3 spec) top (- top (nth 4 spec))) (if (= blk "SX_MKX") 0.6111 (nth 2 spec)) 0.0 n sx:BL))
-  (if (and (member (car dv) '("T" "PS" "PK")) (not (wcmatch (strcase blk) "SX_*"))) (sx:red ob))
+  (if (and (member (car dv) '("T" "PS" "PK")) (or (= blk "SX_PSB") (not (wcmatch (strcase blk) "SX_*")))) (sx:red ob))
   ob)
+
+;;; v3.28: подпись блока питания из ячейки аппарата (I-K) листа «Однолинейка». Возвращает (POS W V).
+;;;   «БП 150W 24V»          -> PS1 / 150 W / 24 V   (номер PS по порядку в щите)
+;;;   «БП G2 150Вт 24В»      -> G2 / 150 W / 24 V   (свой номер: буквы + цифры)
+;;;   «БП PS1|150 W|24 V DC»  -> строки как есть, через «|» (первое слово «БП» отбрасывается)
+(defun sx:ps-num (tk / k ch r)
+  (setq r "" k 1)
+  (while (and (<= k (strlen tk)) (wcmatch (setq ch (substr tk k 1)) "#,`.,`,"))
+    (setq r (strcat r (if (= ch ",") "." ch)) k (1+ k)))
+  r)
+(defun sx:ps-label (s auto / bp toks pos w v parts k)
+  (setq s (sx:s s) bp (substr s 1 2))
+  (if (member bp (list (sx:ru '(1041 1055)) (sx:ru '(1073 1087)) (sx:ru '(1041 1087)))) ; БП бп Бп
+    (setq s (vl-string-trim " " (substr s 3))))
+  (if (vl-string-search "|" s)
+    (progn
+      (setq parts '())
+      (while (setq k (vl-string-search "|" s))
+        (setq parts (cons (vl-string-trim " " (substr s 1 k)) parts) s (substr s (+ k 2))))
+      (setq parts (reverse (cons (vl-string-trim " " s) parts)))
+      (list (if (/= (car parts) "") (car parts) auto) (cond ((cadr parts)) ("")) (cond ((caddr parts)) (""))))
+    (progn
+      (setq pos auto w "" v "" toks (sx:split s))
+      (foreach tk toks
+        (cond ((and (wcmatch tk "@*#") (not (wcmatch tk "#*"))) (setq pos tk))
+              ;; мощность: 150W / 150w / 150Вт / 150ВТ / 150вт
+              ((and (wcmatch tk "#*") (wcmatch tk (strcat "*W,*w,*" (sx:ru '(1042 1090)) ",*" (sx:ru '(1042 1058))
+                                                         ",*" (sx:ru '(1074 1090)))))
+               (setq w (strcat (sx:ps-num tk) " W")))
+              ;; напряжение: 24V / 24v / 24В / 24в
+              ((and (wcmatch tk "#*") (wcmatch tk (strcat "*V,*v,*" (sx:ru '(1042)) ",*" (sx:ru '(1074)))))
+               (setq v (strcat (sx:ps-num tk) " V")))))
+      (list pos w v))))
 
 (defun sx:draw-qf (q u side nbyp / devs H top parts vIns busL ob name spec r xs xd vTop)
   (setq devs (sx:dev-list q) H 0.0)
   (foreach dv devs (setq H (+ H (nth 4 (sx:dev-spec (car dv))))))
-  (setq busL (if (sx:is1 q sx:cBus2) sx:vBus2L sx:vBusL)
+  (setq busL (sx:bus-y q)
         parts (sx:qf-parts q)
         name (sx:s (sx:c q sx:cQFown)))
-  (if (and side devs (> (- (if (sx:is1 q sx:cBus2) sx:vBus2N sx:vBusN) 3.0) (+ sx:vSideRet sx:sideLead H)))
+  (if (and side devs (> (- (sx:bus-n q) 3.0) (+ sx:vSideRet sx:sideLead H)))
     (setq vIns (+ sx:vSideB sx:qfBody))
     ;; аппараты под автоматом: автомат на своём уровне, аппараты — в свободное место до клеммы;
     ;; поднять автомат только на то, что не поместилось (у групп с модулем места нет — как раньше)
@@ -1658,7 +1816,8 @@
     (progn
       (setq ob (sx:insv sx:bQF u vIns 1.0 0.0 (list (sx:digits name) (nth 0 parts) (nth 1 parts) (nth 2 parts)) sx:BL))
       ;; Обычные отходящие автоматы — ваш вид QF_L+N, включая 3P.
-      (sx:dynset ob sx:pVis (if (sx:is1 q sx:cRcd) "QFD" "QF_L+N"))
+      ;; v3.28: автомат на канал модуля (N идёт отдельной линией в обход модуля) — вид QF; с УЗО — QFD.
+      (sx:dynset ob sx:pVis (cond ((sx:is1 q sx:cRcd) "QFD") (nbyp "QF") (t "QF_L+N")))
       (setq r (sx:qf-align ob (cadr (sx:pt u busL))))
       (cond ((= r T) nil)
             ((sx:fit ob sx:pDist 1 (cadr (sx:pt u busL))) nil)
@@ -1667,6 +1826,9 @@
     (progn
       (sx:insv "SX_QF" u vIns 1.0 0.0 (list (sx:digits name) (nth 0 parts) (nth 1 parts) (nth 2 parts)) sx:BL)
       (sx:line u busL u (- vIns sx:vQFcontact) sx:L)))
+  (if (and (sx:node-of q) (< (sx:level-n-gap (sx:node-depth q)) 5.0) (or (not nbyp) (sx:is1 q sx:cRcd)))
+    (sx:line (+ u 2.5) (sx:bus-n q) (+ u 2.5) (- busL 5.0) sx:LN))
+  (sx:draw-aux q u (- vIns 40.2))
   (if side
     ;; сбоку: низ автомата -> вправо -> вверх -> аппараты сверху вниз -> возврат к столбцу -> вниз на вход
     (progn
@@ -1717,7 +1879,7 @@
   (foreach x (list u1 u3) (sx:insv "SX_XTC" x sx:vXTtop 1.0 0.0 (list "XT") sx:BL))
   ;; катушка: A1 снизу, A2 сверху -> N основной шины
   (sx:rect (- u3 4.0) sx:kmCoilB (+ u3 4.0) sx:kmCoilT sx:L)
-  (sx:text (- u3 3.4) (+ sx:kmCoilB 1.0) 2.0 nm sx:T)
+  (sx:text-fit (- u3 3.4) (+ sx:kmCoilB 1.0) 2.0 nm sx:T 6.8)
   (sx:text (+ u3 0.6) (- sx:kmCoilB 2.4) 1.8 "A1" sx:T)
   (sx:text (+ u3 0.6) (+ sx:kmCoilT 0.6) 1.8 "A2" sx:T)
   (sx:line u3 sx:kmCoilT u3 sx:vBusN sx:LN)
@@ -1741,11 +1903,11 @@
 ;;;   (LINE щит линия корень)                              линия под узлом верхнего уровня
 ;;; Линии узла встают на его шину (как вторая шина: D = имя узла, BE = 1). Шина узла — от его аппарата
 ;;; (полшага левее первой линии) до последней линии. Аппарат — между основной шиной и шиной узла.
-;;; Чертёж в один уровень: узлы уровня 2+ не рисуются, их линии — на шине корня (программа предупреждает).
-(setq sx:nodes nil sx:nodeLines nil sx:ndTop 214.6 sx:ndMid 209.4 sx:ndSenB 206.3 sx:ndSenT 208.1)
+;;;   (BRANCH щит линия узел) — непосредственный узел для многоуровневой схемы.
+(setq sx:nodes nil sx:nodeLines nil)
 (defun sx:nodes-file ( / o)
   (if (setq o (sx:beside ".nodes.txt")) (sx:local-read o)))
-(defun sx:nodes-read (panel / f fh ln x)
+(defun sx:nodes-read (panel / f fh ln x direct)
   (setq sx:nodes nil sx:nodeLines nil sx:nodeRev nil)
   (if (and (setq f (sx:nodes-file)) (findfile f) (setq fh (open f "r")))
     (progn
@@ -1761,13 +1923,195 @@
                                             (sx:ru (nth 6 x)) (nth 7 x) (nth 8 x)) sx:nodes)))
                 ((and (= (car x) 'LINE) (= (sx:ru (nth 1 x)) panel))
                  (setq sx:nodeLines (cons (cons (strcase (sx:ru (nth 2 x))) (sx:ru (nth 3 x))) sx:nodeLines)))
+                ((and (= (car x) 'BRANCH) (= (sx:ru (nth 1 x)) panel))
+                 (setq direct (cons (cons (strcase (sx:ru (nth 2 x))) (sx:ru (nth 3 x))) direct)))
                 ;; v3.26: (REV щит "отпечаток") — в отметку построения
                 ((and (= (car x) 'REV) (= (sx:ru (nth 1 x)) panel) (= (type (nth 2 x)) 'STR))
                  (setq sx:nodeRev (nth 2 x))))))))
       (close fh)))
+  (foreach p direct (setq sx:nodeLines (cons p (vl-remove-if '(lambda (a) (= (car a) (car p))) sx:nodeLines))))
   (sx:log (strcat "nodes=" (itoa (length sx:nodes)) " node lines=" (itoa (length sx:nodeLines)))))
-(defun sx:node-find (name) (if (/= name "") (assoc name sx:nodes)))
-(defun sx:node-of (d) (cdr (assoc (strcase (sx:s (sx:c d sx:cLine))) sx:nodeLines)))
+(defun sx:node-find (name) (if (and name (/= name "")) (assoc name sx:nodes)))
+;;; В книге строка на узел. Excel имеет приоритет только при наличии строк выбранного щита.
+(defun sx:clean (value) (vl-string-trim " \t\r\n" (sx:s value)))
+(defun sx:node-kind (name)
+  (cdr (assoc (strcase (sx:clean name))
+      (list (cons (sx:ru '(1059 1047 1054)) "RCD") (cons (sx:ru '(1040 1042 1044 1058)) "RCBO") (cons (sx:ru '(1044 1048 1060 1040 1042 1058 1054 1052 1040 1058)) "RCBO")
+            (cons (sx:ru '(1040 1042 1058 1054 1052 1040 1058)) "QF") (cons (sx:ru '(1056 1059 1041 1048 1051 1068 1053 1048 1050)) "QS")
+            '("QS" . "QS") '("RCBO" . "RCBO") '("QF" . "QF") '("RCD" . "RCD")))))
+(defun sx:line-list (s / i id items)
+  (setq s (vl-string-translate ",\n\r" ";;;" (strcat (sx:s s) ";")))
+  (while (setq i (vl-string-search ";" s))
+    (setq id (strcase (sx:clean (substr s 1 i))) s (substr s (+ i 2)))
+    (if (/= id "") (setq items (cons id items))))
+  (reverse items))
+(defun sx:panel-rows (panel sheetname / sh rg rows)
+  (if (setq sh (cdr (assoc sheetname sx:sheets)))
+    (progn
+      (setq rg (vlax-get-property sh 'Range "A2:H1000")
+            rows (vlax-safearray->list (vlax-variant-value (vlax-get-property rg 'Value2))))
+      (sx:rel rg)
+      (vl-remove-if-not '(lambda (row) (= (sx:clean (car row)) panel))
+                        (mapcar '(lambda (row) (mapcar 'sx:v row)) rows)))))
+;;; Вспомогательные контакты. Строка листа «Доп_контакты» относится к месту автомата.
+;;; Никаких изменений в исходных столбцах. Артикул и ширина нужны для спецификации и компоновки.
+(defun sx:aux-kind (name / v)
+  (setq v (strcase (sx:clean name)))
+  (cond ((member v (list "NO" (sx:ru '(1053 1054)))) "NO")
+        ((member v (list "NC" (sx:ru '(1053 1047)))) "NC")
+        ((member v (list "CO" "SPDT" (sx:ru '(1055 1045 1056 1045 1050 1051 1070 1063 1040 1070 1065 1048 1049)) (sx:ru '(1055 1045 1056 1045 1050 1048 1044 1053 1054 1049)))) "CO")))
+(defun sx:aux-bind (rows recs / row place kind name pins line d ref idx old ent)
+  (setq sx:aux nil)
+  (foreach row rows
+    (setq place (sx:n (nth 1 row)) kind (sx:aux-kind (nth 2 row))
+          name (sx:clean (nth 3 row)) pins (sx:clean (nth 4 row))
+          line (strcase (sx:clean (nth 7 row))) idx (1- (fix place))
+          d (assoc idx recs) old (assoc idx sx:aux)
+          ref (strcat (sx:ru '(1044 1086 1087 95 1082 1086 1085 1090 1072 1082 1090 1099 44 32 1084 1077 1089 1090 1086 32)) (sx:clean (nth 1 row)) ". "))
+    (cond
+      ((or (< place 1) (/= place (fix place)) (not d) (not (sx:is1 d sx:cDraw)) (not (sx:has d sx:cQFown)))
+       (sx:node-problem (strcat ref (sx:ru '(1053 1077 32 1085 1072 1081 1076 1077 1085 32 1072 1074 1090 1086 1084 1072 1090 46 32 1055 1088 1086 1074 1077 1088 1100 1090 1077 32 1089 1090 1086 1083 1073 1077 1094 32 66 46)))))
+      ((or (wcmatch (strcase (sx:clean (sx:c d sx:cQFtxt))) "QS*")
+           (wcmatch (strcase (sx:clean (sx:c d sx:cQFown))) "QS*"))
+       (sx:node-problem (strcat ref (sx:ru '(1042 1099 1073 1077 1088 1080 1090 1077 32 1072 1074 1090 1086 1084 1072 1090 32 1080 1083 1080 32 1076 1080 1092 1072 1074 1090 1086 1084 1072 1090 46)))))
+      ((not kind) (sx:node-problem (strcat ref (sx:ru '(1044 1086 1087 1091 1089 1090 1080 1084 1099 1077 32 1090 1080 1087 1099 32 8212 32 1053 1054 44 32 1053 1047 44 32 1055 1077 1088 1077 1082 1083 1102 1095 1072 1102 1097 1080 1081 46)))))
+      ((and (/= line "") (/= line (strcase (sx:clean (sx:c d sx:cLine)))))
+       (sx:node-problem (strcat ref (sx:ru '(1053 1086 1084 1077 1088 32 1083 1080 1085 1080 1080 32 1080 1079 32 72 32 1086 1090 1083 1080 1095 1072 1077 1090 1089 1103 32 1086 1090 32 82 46 32)) line)))
+      (T
+       (if (= name "") (setq name (strcat (sx:s (sx:c d sx:cQFown)) "." (itoa (1+ (length (cdr old)))))))
+       (setq ent (list kind name pins))
+       (if old
+         (setq sx:aux (subst (append old (list ent)) old sx:aux))
+         (setq sx:aux (cons (list idx ent) sx:aux)))))))
+(defun sx:aux-for (q) (cdr (assoc (sx:i q) sx:aux)))
+;;; Короткий штриховой привод отделяет допконтакты от силовой цепи.
+(defun sx:dash-link (a b y / x)
+  (setq x a)
+  (while (< x b) (sx:line x y (min b (+ x 0.8)) y sx:L) (setq x (+ x 1.3))))
+(defun sx:aux-symbol (item x y sc / kind dx dy left right top bot xmax)
+  (setq kind (car item) dx (* 1.4 sc) dy (* 1.65 sc) left (- x dx) right (+ x dx)
+        top (+ y dy) bot (- y dy) xmax (max 4.0 (- (* 0.5 *sx-step*) 3.2)))
+  ;; Общий вывод, неподвижная сторона и нож. У переключающего контакта два положения.
+  (sx:line x (- bot sc) x bot sx:L)
+  (if (= kind "CO")
+    (progn (sx:line left (+ top sc) left top sx:L) (sx:line right (+ top sc) right top sx:L)
+           (sx:line x bot left top sx:L))
+    (progn (sx:line x (+ top sc) x top sx:L)
+           (if (= kind "NO")
+             (sx:line x bot left top sx:L)
+             (progn (sx:line x bot left top sx:L)
+                    (sx:line x top (- left (* 0.35 sc)) top sx:L)))))
+  (sx:text-fit (- x 3.1) (+ y (* 3.05 sc)) (* 1.65 sc) (nth 1 item) sx:T xmax)
+  (sx:text-fit (- x 3.1) (- y (* 4.7 sc)) (* 1.55 sc) (nth 2 item) sx:T xmax))
+(defun sx:draw-aux (q u mid / items cnt step sc x y stem hi lo item)
+  (if (setq items (sx:aux-for q))
+    (progn
+      (setq cnt (length items) step (min 10.8 (/ 24.0 cnt)) sc (min 1.0 (/ step 10.0))
+            x (+ u 6.25) stem (+ u 2.8) hi (+ mid (* 0.5 (1- cnt) step))
+            lo (- mid (* 0.5 (1- cnt) step)) y hi)
+      (sx:dash-link (- u 1.55) stem mid)
+      (if (> hi lo) (sx:line stem hi stem lo sx:L))
+      (foreach item items
+        (sx:dash-link stem (- x (* 0.7 sc)) y)
+        (sx:aux-symbol item x y sc)
+        (setq y (- y step))))))
+
+
+(defun sx:node-problem (msg)
+  (if (not (member msg sx:node-errors)) (setq sx:node-errors (cons msg sx:node-errors))))
+(defun sx:parse-nodes (rows / row id parent kind phases label line)
+  (setq sx:nodes nil sx:nodeLines nil sx:nodeRev nil)
+  (foreach row rows
+    (setq id (strcase (sx:clean (nth 1 row))) parent (strcase (sx:clean (nth 5 row)))
+          kind (sx:node-kind (nth 2 row)) phases (sx:n (nth 6 row))
+          label (sx:clean (nth 3 row)))
+    (if (= (sx:clean (nth 6 row)) "") (setq phases 1))
+    (cond
+      ((or (= id "") (assoc id sx:nodes)) (sx:node-problem (strcat (sx:ru '(1059 1079 1083 1099 95 1089 1093 1077 1084 1099 46 32 1055 1091 1089 1090 1086 1081 32 1080 1083 1080 32 1087 1086 1074 1090 1086 1088 1085 1099 1081 32 73 68 32)) id)))
+      ((not kind) (sx:node-problem (strcat id (sx:ru '(32 8212 32 1087 1088 1086 1074 1077 1088 1100 1090 1077 32 1074 1080 1076 32 1072 1087 1087 1072 1088 1072 1090 1072 32 1074 32 1089 1090 1086 1083 1073 1094 1077 32 67 46)))))
+      ((not (or (= phases 1) (= phases 3))) (sx:node-problem (strcat id (sx:ru '(32 8212 32 1091 1082 1072 1078 1080 1090 1077 32 49 32 1080 1083 1080 32 51 32 1092 1072 1079 1099 32 1074 32 1089 1090 1086 1083 1073 1094 1077 32 71 46)))))
+      (T
+       (setq sx:nodes (cons (list id kind (if (= label "") id label) (sx:clean (nth 4 row)) parent 0 (fix phases)) sx:nodes))
+       (foreach line (sx:line-list (nth 7 row))
+         (if (assoc line sx:nodeLines)
+           (sx:node-problem (strcat (sx:ru '(1051 1080 1085 1080 1103 32 1091 1082 1072 1079 1072 1085 1072 32 1076 1074 1072 1078 1076 1099 32 1074 32 1091 1079 1083 1072 1093 32 1089 1093 1077 1084 1099 46 32)) line))
+           (setq sx:nodeLines (cons (cons line id) sx:nodeLines))))))))
+;;; От непосредственного узла до корня. Цикл и неизвестный ID блокируют обновление до очистки.
+(defun sx:node-chain (id / ids node)
+  (while (and id (/= id ""))
+    (cond ((member id ids) (sx:node-problem (strcat (sx:ru '(1062 1080 1082 1083 32 1074 32 1091 1079 1083 1072 1093 32 1089 1093 1077 1084 1099 46 32)) id)) (setq id nil))
+          ((not (setq node (sx:node-find id))) (sx:node-problem (strcat (sx:ru '(1053 1077 32 1085 1072 1081 1076 1077 1085 32 1091 1079 1077 1083 32 1089 1093 1077 1084 1099 46 32)) id)) (setq id nil))
+          (T (setq ids (cons id ids) id (nth 4 node)))))
+  (reverse ids))
+(defun sx:node-levels ( / depth nd new)
+  (setq sx:depth 0)
+  (foreach nd sx:nodes
+    (setq depth (length (sx:node-chain (car nd)))
+          new (cons (append (sx:head nd 5) (list depth (nth 6 nd))) new)
+          sx:depth (max sx:depth depth)))
+  (setq sx:nodes (reverse new)))
+(defun sx:node-of (d)
+  (cond ((cdr (assoc (strcase (sx:clean (sx:c d sx:cLine))) sx:nodeLines)))
+        ((sx:has d sx:cQFown) (cdr (assoc (sx:s (sx:c d sx:cQFown)) sx:node-groups)))))
+(defun sx:node-bind (recs / pair d k id other lines)
+  (setq sx:node-groups nil)
+  (sx:node-levels)
+  (foreach d recs
+    (if (and (sx:is1 d sx:cDraw) (sx:has d sx:cLine))
+      (progn
+        (setq lines (cons (strcase (sx:clean (sx:c d sx:cLine))) lines)
+              id (cdr (assoc (car lines) sx:nodeLines))
+              k (sx:s (sx:c d sx:cGrp)))
+        (if (and id (/= k ""))
+          (cond ((not (setq other (assoc k sx:node-groups))) (setq sx:node-groups (cons (cons k id) sx:node-groups)))
+                ((/= id (cdr other)) (sx:node-problem (strcat (sx:ru '(1054 1076 1080 1085 32 1072 1074 1090 1086 1084 1072 1090 32 1085 1072 1079 1085 1072 1095 1077 1085 32 1088 1072 1079 1085 1099 1084 32 1091 1079 1083 1072 1084 46 32)) k))))))))
+  (foreach pair sx:nodeLines
+    (sx:node-chain (cdr pair))
+    (if (not (member (car pair) lines)) (sx:node-problem (strcat (sx:ru '(1053 1077 1090 32 1083 1080 1085 1080 1080 32 1091 1079 1083 1072 32 1074 32 1089 1093 1077 1084 1077 46 32)) (car pair)))))
+  (foreach d recs
+    (if (and (sx:is1 d sx:cDraw) (sx:has d sx:cQFown) (setq id (sx:node-of d))
+             (or (sx:feed-p d) (sx:kma-p d) (and (sx:is1 d sx:cBus2) (/= (sx:s (sx:c d sx:cBusName)) id))))
+      (sx:node-problem (strcat (sx:ru '(1055 1088 1086 1074 1077 1088 1100 1090 1077 32 1085 1072 1079 1085 1072 1095 1077 1085 1080 1077 32 1074 1090 1086 1088 1086 1081 32 1096 1080 1085 1099 46 32)) (sx:s (sx:c d sx:cQFown))))))
+  (sx:nodes-apply recs))
+(defun sx:node-depth (d / nd)
+  (if (setq nd (sx:node-find (sx:node-of d))) (nth 5 nd) (if (sx:is1 d sx:cBus2) 1 0)))
+(defun sx:level-pitch () (min (- sx:vBusL sx:vBus2L) (/ 16.0 (max 1 (if sx:depth sx:depth 1)))))
+(defun sx:level-n-gap (level)
+  (if (or (= level 0) (= level sx:depth)) 5.0 (min 5.0 (* 0.54 (sx:level-pitch)))))
+(defun sx:level-y (level) (- sx:vBusL (* level (sx:level-pitch))))
+(defun sx:bus-y (d)
+  (if (sx:node-of d) (sx:level-y (sx:node-depth d)) (if (sx:is1 d sx:cBus2) sx:vBus2L sx:vBusL)))
+(defun sx:bus-n (d) (- (sx:bus-y d) (if (sx:node-of d) (sx:level-n-gap (sx:node-depth d)) 5.0)))
+(defun sx:node-span (id lst / us)
+  (setq us (mapcar 'sx:u (vl-remove-if-not '(lambda (d) (member id (sx:node-chain (sx:node-of d)))) lst)))
+  (if us (list (apply 'min us) (apply 'max us))))
+(defun sx:node-check-order (draw / nd sp d)
+  (foreach nd sx:nodes
+    (if (setq sp (sx:node-span (car nd) draw))
+      (foreach d draw
+        (if (and (< (car sp) (sx:u d) (cadr sp)) (sx:has d sx:cQFown)
+                 (not (member (car nd) (sx:node-chain (sx:node-of d)))))
+          (sx:node-problem (strcat (car nd) (sx:ru '(32 8212 32 1084 1077 1078 1076 1091 32 1083 1080 1085 1080 1103 1084 1080 32 1091 1079 1083 1072 32 1089 1090 1086 1080 1090 32 1095 1091 1078 1086 1081 32 1072 1074 1090 1086 1084 1072 1090 46 32)) (sx:s (sx:c d sx:cQFown))))))
+      (sx:node-problem (strcat (car nd) (sx:ru '(32 8212 32 1085 1077 1090 32 1083 1080 1085 1080 1081 46 32 1054 1073 1085 1086 1074 1080 1090 1077 32 1089 1090 1088 1091 1082 1090 1091 1088 1091 32 1091 1079 1083 1086 1074 46)))))))
+;;; У каждого уровня свои шины L и N. На следующем листе продолжаем шину без повторного аппарата.
+(defun sx:node-buses (onsheet draw us ue / nd sp full x endx level y n prev more tag)
+  (foreach nd sx:nodes
+    (if (setq sp (sx:node-span (car nd) onsheet))
+      (progn
+        (setq full (sx:node-span (car nd) draw) prev (< (car full) (car sp)) more (> (cadr full) (cadr sp))
+              x (max (+ us 5.0) (- (car sp) (* 0.5 *sx-step*)))
+              endx (min (- ue 2.0) (+ (cadr sp) (* 0.5 *sx-step*) -1.5))
+              level (nth 5 nd) y (sx:level-y level) n (- y (sx:level-n-gap level))
+              tag (strcat (if (= (nth 6 nd) 3) "L1,L2,L3" "L") " (" (car nd) ")"))
+        (if more (setq endx (- ue 2.0)))
+        (sx:line x y endx y sx:L)
+        (sx:line (+ x 2.5) n endx n sx:LN)
+        (if prev
+          (progn (sx:arr (+ x 2.0) y 1 sx:L) (sx:arr (+ x 4.5) n 1 sx:LN))
+          (sx:draw-node nd x (sx:level-y (1- level)) y (- endx x) (sx:level-n-gap (1- level)) (sx:level-n-gap level)))
+        (if more (progn (sx:arr endx y 1 sx:L) (sx:arr endx n 1 sx:LN)))
+        (sx:text-fit (+ (car sp) 1.35) (+ y 0.55) 1.55 tag sx:T (min (- *sx-step* 2.5) (- endx (car sp) 1.9)))))))
+
 ;;; запись с новым значением столбца col
 (defun sx:setc (rec col val / k)
   (setq k 0)
@@ -1823,14 +2167,12 @@
       (close fh)
       (sx:log (strcat "stamp: " f " book=" (nth 3 me) " nodes=" (nth 4 me) " saved=" (sx:str (nth 6 me)))))
     (sx:log "stamp: file not written")))
-;;; (min max) мест линий узла на листе
-(defun sx:node-span (id lst / us)
-  (setq us (mapcar 'sx:u (vl-remove-if-not '(lambda (d) (= (sx:node-of d) id)) lst)))
-  (if us (list (apply 'min us) (apply 'max us))))
-(defun sx:node-x (sp) (- (car sp) (* 0.5 *sx-step*)))
 ;;; аппарат узла (ГОСТ 2.755 / 2.710): нож; автомат — крест у неподвижного контакта; УЗО — датчик тока на L и N
-(defun sx:draw-node (nd x / kind y1 y2)
-  (setq kind (nth 1 nd) y1 sx:ndTop y2 sx:ndMid)
+(defun sx:draw-node (nd x upper lower span up-n low-n / kind y1 y2 sx:vBusL sx:vBusN sx:vBus2L sx:vBus2N sx:ndSenB sx:ndSenT)
+  (setq kind (nth 1 nd) y1 (- upper (min 1.45 (* 0.16 (- upper lower))))
+        y2 (- upper (* 0.61 (- upper lower)))
+        sx:vBusL upper sx:vBusN (- upper up-n) sx:vBus2L lower sx:vBus2N (- lower low-n)
+        sx:ndSenB (+ lower (* 0.09 (- upper lower))) sx:ndSenT (+ lower (* 0.24 (- upper lower))))
   (sx:dot x sx:vBusL sx:L)
   (sx:line x sx:vBusL x y1 sx:L)
   (sx:line x y2 (- x 2.6) (- y1 0.4) sx:L)
@@ -1851,7 +2193,7 @@
       (sx:line (- x 3.4) (/ (+ sx:ndSenB sx:ndSenT) 2.0) (- x 3.4) (- (/ (+ y1 y2) 2.0) 0.2) sx:LN)
       (sx:line (- x 3.4) (- (/ (+ y1 y2) 2.0) 0.2) (- x 1.3) (- (/ (+ y1 y2) 2.0) 0.2) sx:LN)))
   ;; подпись: обозначение и аппарат — над шиной N, правее стойки N
-  (sx:text (+ x 3.6) (+ sx:vBusN 1.2) 1.8 (strcat (nth 2 nd) " " (nth 3 nd)) sx:T))
+  (sx:text-fit (+ x 4.6) (+ sx:vBusN (* 0.22 up-n)) (min 1.8 (* up-n 0.48)) (strcat (nth 2 nd) " " (nth 3 nd)) sx:T (- span 5.1)))
 
 (setq sx:devRoom 24.0)   ; мм под автоматом для аппаратов (до клеммы XT остаётся место для засечек)
 (defun sx:qf-low (u) (cond ((cdr (assoc u sx:qflow))) (t sx:vComb)))
@@ -1865,11 +2207,11 @@
     (if (sx:has q sx:cQFown)
       (progn
         (setq gid (sx:s (sx:c q sx:cQFown)) u (sx:u q)
-              busN (if (sx:is1 q sx:cBus2) sx:vBus2N sx:vBusN)
+              busN (sx:bus-n q)
               devs (sx:dev-list q))
         ;; БП/трансформатор сбоку, если соседний справа столбец (на том же листе) без автомата
         (setq lowv (and devs (not (vl-some '(lambda (dv) (not (member (car dv) '("T" "PS" "PK")))) devs))))
-        (setq side (and lowv
+        (setq side (and lowv (not (sx:aux-for q))
                         (= (sx:sheet (1+ (sx:i q))) (sx:sheet (sx:i q)))
                         (not (vl-some '(lambda (d) (and (= (sx:i d) (1+ (sx:i q))) (sx:has d sx:cQFown))) draw))))
         (setq members (vl-remove-if-not '(lambda (d) (= (sx:s (sx:c d sx:cGrp)) gid)) draw))
@@ -1882,7 +2224,7 @@
                       members))
         (setq chF (vl-remove-if-not '(lambda (d) (sx:c d sx:cCh)) feeds)
               xtF (vl-remove-if '(lambda (d) (sx:c d sx:cCh)) feeds)
-              chU (mapcar 'sx:u chF)
+              chU (mapcar 'sx:u (vl-remove-if-not 'sx:channel-feed chF))
               xtU (mapcar 'sx:u xtF))
         ;; N отдельной линией (обход модуля) — только у групп 230 В через модуль
         (setq sx:gHasCh (if chU T nil))
@@ -1900,14 +2242,18 @@
             (sx:chain (cons u xtU) sx:vXTtop sx:L)))
         ;; нейтраль: только у групп через модуль (230 В) — спуск слева от автомата, между блоками,
         ;; и вправо по клеммам N. У групп без модуля N показывает сам блок автомата.
-        (setq xts (vl-remove-if-not '(lambda (d) (sx:is1 d sx:cXT)) members))
-        (if (and chU xts (not lowv))  ; = nbyp
+        ;; v3.28: у дифавтомата (QFD, 30 мА) N идёт через аппарат — обход от шины N не рисуем
+        ;; (иначе N на схеме минует УЗО).
+        (setq xts (vl-remove-if-not '(lambda (d) (and (sx:is1 d sx:cXT) (not (sx:heat d)))) members))
+        (if (and chU xts (not lowv) (not (sx:is1 q sx:cRcd)))  ; = nbyp
           (progn
-            (setq xN (+ (min u (apply 'min chU)) sx:nDx)
+            (setq xN (if (sx:node-of q) (+ u 3.0) (+ (min u (apply 'min chU)) sx:nDx))
                   hi (apply 'max (mapcar 'sx:u xts)))
             (sx:line xN busN xN sx:vXTN sx:LN)
             (sx:dot xN busN sx:LN)
-            (sx:hline xN hi sx:vXTN sx:LN))))))))
+            (if (and (sx:node-of q) (< (apply 'min (mapcar 'sx:u xts)) xN))
+              (sx:hline (apply 'min (mapcar 'sx:u xts)) xN sx:vXTN sx:LN))
+            (if (> hi xN) (sx:hline xN hi sx:vXTN sx:LN)))))))))
     (strcat "group " (sx:rowinfo q))))))
 
 ;;; ёмкость модулей (модель -> число каналов) из именованного диапазона «Модули_спр»
@@ -1951,6 +2297,88 @@
   (sx:line (- u 1.2) (+ m 0.6) u (+ m 1.6) lay)
   (sx:line u (+ m 1.6) u (+ v2 1.5) lay))
 
+;;; v3.28: части одного модуля на листе. Модуль можно продолжить в другом месте (L = «R.1»): между частями
+;;; стоят места других линий. Каждая часть — свой контур (разрывы по каналам, как между листами).
+;;; Разрыв — если между соседними местами модуля есть место с содержимым и другим модулем (или без модуля).
+(defun sx:mod-runs (ds draw / mod runs cur prev)
+  (setq ds (vl-sort ds '(lambda (a b) (< (sx:i a) (sx:i b))))
+        mod (sx:s (sx:c (car ds) sx:cMod)))
+  (foreach d ds
+    (if (and prev
+             (vl-some '(lambda (o) (and (> (sx:i o) (sx:i prev)) (< (sx:i o) (sx:i d))
+                                        (sx:content-p o) (/= (sx:s (sx:c o sx:cMod)) mod)))
+                      draw))
+      (setq runs (cons (reverse cur) runs) cur nil))
+    (setq cur (cons d cur) prev d))
+  (reverse (cons (reverse cur) runs)))
+
+;;; HeatingBOX. Один вход на модуль. Общая шина и контакты находятся внутри рамки.
+;;; Узнаём модель по AI (групповая формула) или L на первой строке.
+(defun sx:heat-model (model / name)
+  (setq name (vl-list->string (vl-remove-if '(lambda (c) (member c '(9 32 45 95))) (vl-string->list (strcase (sx:s model))))))
+  (wcmatch name "*ZCL8H230*,*ZCL6H230*,*ZCL8HT230*,*ZCL6HT230*,*HEATINGBOX*"))
+(defun sx:heat-index (draw / d mod model known)
+  (setq sx:heat-mods nil)
+  (foreach d draw
+    (setq mod (sx:s (sx:c d sx:cMod)) model (sx:s (sx:c d sx:cModel)))
+    (if (and (/= mod "") (not (assoc mod known)))
+      (progn
+        (if (= model "") (setq model (sx:s (sx:c d 12))))
+        (if (sx:heat-model model)
+          (setq known (cons (cons mod model) known))))))
+  (foreach d draw
+    (if (and (sx:c d sx:cCh) (/= (sx:s (sx:c d sx:cChT)) "=")
+             (setq mod (sx:s (sx:c d sx:cMod))) (assoc mod known))
+      (setq sx:heat-mods (cons (list mod (cdr (assoc mod known)) (sx:i d) (sx:s (sx:c d sx:cGrp))) sx:heat-mods))))
+  (setq sx:heat-mods (reverse sx:heat-mods))
+  (foreach d sx:heat-mods
+    (if (and (/= (nth 3 d) "") (/= (nth 3 d) (nth 3 (assoc (car d) sx:heat-mods))))
+      (sx:node-problem (strcat "HeatingBOX " (car d) (sx:ru '(32 8212 32 1091 1082 1072 1079 1072 1085 1086 32 1085 1077 1089 1082 1086 1083 1100 1082 1086 32 1072 1074 1090 1086 1084 1072 1090 1086 1074 32 1076 1083 1103 32 1086 1076 1085 1086 1075 1086 32 1074 1093 1086 1076 1072 46)))))))
+(defun sx:heat (d) (assoc (sx:s (sx:c d sx:cMod)) sx:heat-mods))
+(defun sx:channel-feed (d / hit)
+  (or (not (setq hit (sx:heat d))) (= (nth 2 hit) (sx:i d))))
+(defun sx:heat-run (ds xl xr / firstrow lastrow start endx bus mid hasin more item)
+  (setq firstrow (car ds) lastrow (last ds)
+        start (sx:u firstrow) endx (sx:u lastrow) bus (- sx:vBoxTop 1.65)
+        mid (sx:s (sx:c firstrow sx:cMod)) item (sx:heat firstrow)
+        hasin (= (sx:i firstrow) (nth 2 item))
+        more (vl-some '(lambda (part) (and (= (car part) mid) (> (nth 2 part) (sx:i lastrow)))) sx:heat-mods))
+  (sx:line xl sx:vBoxBot xr sx:vBoxBot sx:L)
+  (sx:line xl sx:vBoxTop xr sx:vBoxTop sx:L)
+  (if hasin
+    (progn
+      (sx:line xl sx:vBoxBot xl sx:vBoxTop sx:L)
+      (sx:line start sx:vIN0 start (+ sx:vIN 1.0) sx:L)
+      (sx:insv "SX_HBIN" start sx:vIN 1.0 0.0 nil sx:BL)
+      (sx:line start (- sx:vIN 1.0) start bus sx:L))
+    (progn
+      (sx:breakv xl sx:vBoxBot sx:vBoxTop sx:L)
+      (sx:line (+ xl 0.5) bus start bus sx:L)
+      (sx:arr (+ xl 3.2) bus 1 sx:L)))
+  (if (> endx start) (sx:line start bus endx bus sx:L))
+  (if more
+    (progn
+      (sx:breakv xr sx:vBoxBot sx:vBoxTop sx:L)
+      (sx:line endx bus (- xr 0.5) bus sx:L)
+      (sx:arr (- xr 0.5) bus 1 sx:L))
+    (sx:line xr sx:vBoxBot xr sx:vBoxTop sx:L))
+  (sx:line (- start 4.3) sx:vBoxTop (- start 4.3) sx:vKNX sx:KNX)
+  (sx:textr (- start 4.7) (+ sx:vBoxTop 0.6) 2.2 "KNX" sx:KNX 90.0)
+  (sx:text-fit (- start 6.3) (+ sx:vBoxBot 0.7) 2.0 mid sx:KNX 5.3)
+  (if (= start endx)
+    (sx:text-fit (+ start 0.7) (+ sx:vBoxTop 3.0) 1.6 (cadr item) sx:KNX 6.6)
+    (sx:text-fit (+ start 4.2) (+ sx:vBoxBot 0.7) 2.0 (cadr item) sx:KNX (- *sx-step* 5.2))))
+;;; Резервный выход получает номер и контакт. Спуск до XT строим по признаку клеммы.
+(defun sx:heat-channel (d u / bus bot)
+  (setq bus (- sx:vBoxTop 1.65) bot (- sx:vBoxBot 1.65))
+  (sx:line u bus (+ u 3.4) (+ sx:vBoxBot 1.65) sx:L)
+  (sx:line u (+ sx:vBoxBot 2.0) u (+ bot 1.0) sx:L)
+  (sx:text-fit (- u 5.5) (- bus 3.2) 2.1 (sx:s (sx:c d sx:cCh)) sx:L 4.7)
+  (sx:insv "SX_HBOUT" u bot 1.0 0.0 nil sx:BL)
+  (if (or (sx:is1 d sx:cXT) (sx:is1 d sx:cHasLine))
+    (sx:line u (- bot 1.0) u sx:vChBase sx:L)))
+
+
 (defun sx:draw-modules (draw / segs key item ds umin umax chs cap xl xr knx)
   (setq segs '() knx '())
   (foreach d draw
@@ -1967,12 +2395,15 @@
   (foreach item segs
    (if (sx:wantM (car item))
    (sx:ttry (strcat "M|" (car item)) (function (lambda ()
-    (setq ds (cdr item)
-          umin (apply 'min (mapcar 'sx:u ds))
+    (foreach ds (sx:mod-runs (cdr item) draw)
+    (setq umin (apply 'min (mapcar 'sx:u ds))
           umax (apply 'max (mapcar 'sx:u ds))
           chs (mapcar '(lambda (d) (fix (sx:n (sx:c d sx:cCh)))) ds)
           cap (cdr (assoc (sx:s (sx:c (car ds) sx:cModel)) sx:models))
           xl (- umin 7.1) xr (+ umax 6.9))
+    (if (sx:heat (car ds))
+      (sx:heat-run ds xl xr)
+      (progn
     ;; контур модуля; если каналы идут дальше / начинаются не с 1-го — линия разрыва
     (sx:line xl sx:vBoxBot xr sx:vBoxBot sx:L)
     (sx:line xl sx:vBoxTop xr sx:vBoxTop sx:L)
@@ -1983,8 +2414,8 @@
     ;; шина KNX и подписи
     (sx:line (- umin 4.3) sx:vBoxTop (- umin 4.3) sx:vKNX sx:KNX)
     (sx:textr (- umin 4.7) (+ sx:vBoxTop 0.6) 2.2 "KNX" sx:KNX 90.0)
-    (sx:text (- umin 6.2) (+ sx:vBoxBot 0.9) 2.5 (sx:s (sx:c (car ds) sx:cMod)) sx:KNX)
-    (sx:text (+ umin 3.0) (- sx:vBoxTop 3.4) 2.2 (sx:s (sx:c (car ds) sx:cModel)) sx:KNX)))
+    (sx:text-fit (- umin 6.2) (+ sx:vBoxBot 0.9) 2.5 (sx:s (sx:c (car ds) sx:cMod)) sx:KNX 5.5)
+    (sx:text-fit (+ umin 3.0) (- sx:vBoxTop 3.4) 2.2 (sx:s (sx:c (car ds) sx:cModel)) sx:KNX (min (- xr umin 3.4) (- *sx-step* 4.0))))))))
     (strcat "module " (car item)))))
   ;; шина KNX — одна линия через все модули щита, между листами — разрыв со стрелками
   (if (and knx (or (not sx:part) sx:onlyM))
@@ -1997,10 +2428,49 @@
   (and (= sym "BOX") (member (sx:s (sx:c d sx:cUgoRu)) '("" "0")) T))
 
 ;;; кабельный вывод: линия от клеммы к верху символа + блок «Вывод» (или простой значок SX_U_OUT)
+;;; ---------------------------------------------------------------- узел с коробкой (v3.28)
+;;; Первое место узла — обычная строка с каналом и клеммой (её кабель — общий). Следующие места — N = «к»
+;;; (BG = "K"): свой канал и клемма щита, в общий кабель (как «+»), но со своим УГО. Под общим кабелем —
+;;; рамка коробки, разводка к клеммам XT1..XTn коробки, под каждой — УГО места (ниже обычного на sx:bxUgoDv).
+(defun sx:box-txt ()
+  (cond (sx:bxTxt) ((sx:ru '(1050 1086 1088 1086 1073 1082 1072 32 1088 1072 1089 1087 1088 1077 1076 1077 1083 1080 1090 1077 1083 1100 1085 1072 1103)))))
+(defun sx:box-k-p (d) (= (sx:s (sx:c d sx:cChT)) "K"))
+;;; места «к» сразу за первым местом h (места без содержимого пропускаются); nil — h не начало узла
+(defun sx:box-members (h draw / res stop)
+  (if (not (sx:box-k-p h))
+    (foreach d (vl-sort (vl-remove-if-not '(lambda (o) (> (sx:i o) (sx:i h))) draw)
+                        '(lambda (a b) (< (sx:i a) (sx:i b))))
+      (if (and (not stop) (sx:content-p d))
+        (if (and (sx:box-k-p d) (sx:is1 d sx:cXT))
+          (setq res (cons d res))
+          (setq stop T)))))
+  (reverse res))
+(defun sx:draw-box (h mem / uh us ul k)
+  (setq uh (sx:u h) us (mapcar 'sx:u mem) ul (apply 'max us))
+  ;; общий кабель первого места — вниз до его клеммы коробки
+  (sx:line uh sx:xtb uh sx:bxXT sx:L)
+  ;; разводка: от общего кабеля вправо, к каждой клемме коробки — с фаской
+  (sx:line uh (+ sx:bxFan 2.0) (+ uh 2.0) sx:bxFan sx:L)
+  (sx:hline (+ uh 2.0) (- ul 2.0) sx:bxFan sx:L)
+  (foreach u us
+    (sx:line (- u 2.0) sx:bxFan u (- sx:bxFan 2.0) sx:L)
+    (sx:line u (- sx:bxFan 2.0) u sx:bxXT sx:L))
+  ;; рамка и подпись
+  (sx:rect (- uh sx:bxDx) sx:bxBot (+ ul sx:bxDx) sx:bxTop sx:L)
+  (sx:text-fit (+ uh sx:bxTxtDx) sx:bxTxtV sx:bxTxtH (sx:box-txt) sx:L (- (+ ul sx:bxDx) uh sx:bxTxtDx 0.8))
+  ;; клеммы коробки XT1..XTn и УГО под ними
+  (setq k 0 sx:ugoDv sx:bxUgoDv)
+  (foreach d (cons h mem)
+    (setq k (1+ k))
+    (sx:insv "SX_XTC" (sx:u d) sx:bxXT 1.0 0.0 (list (strcat "XT" (itoa k))) sx:BL)
+    (setq sx:xtb (- sx:bxXT 2.0))
+    (if (sx:is1 d sx:cHasLine) (sx:draw-ugo d (sx:u d))))
+  (setq sx:ugoDv 0.0 sx:xtb sx:vXTbot))
+
 (defun sx:draw-outlet (d u / blk ob)
   (setq blk (sx:blk sx:bOut "SX_U_OUT"))
-  (sx:line u sx:xtb u sx:vOutTop sx:L)
-  (setq ob (sx:insv blk u sx:vOutTop 1.0 0.0 nil sx:BL))
+  (sx:line u sx:xtb u (+ sx:vOutTop sx:ugoDv) sx:L)
+  (setq ob (sx:insv blk u (+ sx:vOutTop sx:ugoDv) 1.0 0.0 nil sx:BL))
   (sx:red ob)
   ob)
 
@@ -2171,10 +2641,12 @@
       (sx:line u qsTop u sx:fdLoop sx:L)
       (sx:hline u xb sx:fdLoop sx:L)
       (sx:line xb sx:fdLoop xb (- sx:vQFins sx:qfBody) sx:L)
-      (sx:feed-qf xb (- sx:vQFins sx:qfBody) tgt (sx:feed-qsvals q) (sx:feed-qsvis q)))
+      (sx:feed-qf xb (- sx:vQFins sx:qfBody) tgt (sx:feed-qsvals q) (sx:feed-qsvis q))
+      (sx:draw-aux q xb (- sx:vQFins 40.2)))
     ;; вводной аппарат щита под фидером и петля к началу шины
     (progn
       (sx:feed-qf u sx:fdQsBot qsTop (sx:feed-qsvals q) (sx:feed-qsvis q))
+      (sx:draw-aux q u (+ sx:fdQsBot sx:qfBody -40.2))
       (sx:line u sx:fdQsBot u sx:fdLoop sx:L)
       (sx:hline u xb sx:fdLoop sx:L)
       (sx:line xb sx:fdLoop xb tgt sx:L))))
@@ -2210,8 +2682,8 @@
         ;; своего блока УГО нет (рисовалась бы белая заглушка) -> красный кабельный вывод
         (sx:draw-outlet d u)
         (progn
-      (sx:line u sx:xtb u (nth 5 spec) sx:L)
-      (setq ob (sx:insv blk u (nth 4 spec) (nth 2 spec) (nth 3 spec)
+      (sx:line u sx:xtb u (+ (nth 5 spec) sx:ugoDv) sx:L)
+      (setq ob (sx:insv blk u (+ (nth 4 spec) sx:ugoDv) (nth 2 spec) (nth 3 spec)
                         (if (= sym "BOX") (list (sx:s (sx:c d sx:cLine))) (list "")) sx:BL))
       ;; состояние видимости (7-й элемент) и свой цвет (8-й); иначе тёмно-красный, как раньше
       (if (nth 6 spec) (sx:dynset ob sx:pVis (nth 6 spec)))
@@ -2224,6 +2696,7 @@
 (defun sx:xt-label (ob u / bb tx ty)
   (if (and ob (= (vla-get-hasattributes ob) :vlax-true))
     (foreach a (vlax-invoke ob 'GetAttributes)
+      (sx:attfit a (max 3.0 (- *sx-step* sx:xtLblDx 4.0)))
       (setq sx:bbctx (strcat "xt|" (vla-get-name ob) "|" (vla-get-tagstring a)))
       (if (and (/= (vla-get-textstring a) "") (setq bb (sx:attbox a)))
         (progn
@@ -2306,8 +2779,8 @@
   (sx:green ob)
   ob)
 
-(defun sx:draw-rows (draw / prev u bf xt two blkn ob xseen)
-  (setq prev nil xseen nil sx:dsLast nil)
+(defun sx:draw-rows (draw / prev u bf xt two blkn ob xseen mem)
+  (setq prev nil xseen nil sx:dsLast nil sx:ugoDv 0.0)
   (foreach d draw
    (if (not (sx:wantP (sx:i d)))
     ;; место не перестраивается: только состояние для следующих строк (перемычки «=», повтор XT)
@@ -2335,7 +2808,9 @@
              (setq sx:xtb sx:vXTbot)))
     (if (and (sx:c d sx:cCh) (/= bf "="))
       (progn
-        (sx:ins "SX_CH" u sx:vChBase (list (cons "CH" (sx:s (sx:c d sx:cCh)))) sx:BL)
+        (if (sx:heat d)
+          (sx:heat-channel d u)
+          (sx:ins "SX_CH" u sx:vChBase (list (cons "CH" (sx:s (sx:c d sx:cCh)))) sx:BL))
         (cond
           ((sx:is1 d sx:cXT) (sx:line u sx:vChBase u sx:vXTtop sx:L))
           ;; канал без клеммы (напр. датчики протечки): сразу линия к УГО
@@ -2347,8 +2822,10 @@
         ;; двухуровневая клемма (XT без земли) - только когда на клемму приходят два проводника:
         ;; параллельная линия «=» или повтор номера XT; обычная клемма - XT с кружком PE
         (setq xt (sx:s (sx:c d sx:cXTtxt))
+              mem (sx:box-members d draw)
               two (or (and (= bf "=") prev) (and (/= xt "") (member (strcase xt) xseen))
-                      (sx:is1 d sx:cLow))   ; слаботочная линия — клемма без PE
+                      (sx:is1 d sx:cLow)    ; слаботочная линия — клемма без PE
+                      (sx:box-k-p d) mem)   ; v3.28: узел с коробкой — клеммы без PE, как в образце
               blkn (if two (sx:blk sx:bXT2 "SX_XT2") (sx:blk sx:bXT "SX_XT")))
         (if (/= xt "") (setq xseen (cons (strcase xt) xseen)))
         (if two (setq sx:xtb (+ sx:vXTbot 2.0)))
@@ -2374,6 +2851,9 @@
           ((and (sx:is1 d sx:cJoin) prev)
            (sx:hline (sx:u prev) u sx:vJoin sx:L)
            (sx:line u sx:xtb u sx:vJoin sx:L))
+          ;; v3.28: первое место узла с коробкой — коробка и УГО всех мест узла
+          ((and (sx:is1 d sx:cHasLine) mem)
+           (sx:draw-box d mem))
           ((sx:is1 d sx:cHasLine)
            (sx:draw-ugo d u)))
         (setq prev d)))))
@@ -2455,8 +2935,7 @@
          (setq sx:lib path)))
       ((= res 2)
        (if (setq p (getpoint (strcat "\n" (sx:ru '(1059 1082 1072 1078 1080 1090 1077 32 1083 1077 1074 1099 1081 32 1085 1080 1078 1085 1080 1081 32 1091 1075 1086 1083 32 1090 1072 1073 1083 1080 1094 1099 32 1089 1093 1077 1084 1099 58 32)))))
-         (progn (setq sx:inspt (trans p 1 0))
-                (vlax-ldata-put "SX_Schema" "pt" sx:inspt))))
+         (setq sx:inspt (trans p 1 0))))
       ((= res 1)
        (cond
          ((null sx:wb) (setq sx:status (sx:ru '(1042 1099 1073 1077 1088 1080 1090 1077 32 1092 1072 1081 1083 32 69 120 99 101 108 46)) res 5))
@@ -2620,11 +3099,106 @@
   (setq r (getkword (strcat "\n" (sx:ru '(1056 1080 1089 1086 1074 1072 1090 1100 32 1074 1089 1105 32 1088 1072 1074 1085 1086 63 32 91 1044 1072 47 1053 1077 1090 93 32 60 1044 1072 62 32 40 89 101 115 47 78 111 41 58 32)))))
   (/= r "No"))
 
+;;; Снимок хранится в DWG, без пути к временным файлам. Цветные рамки grdraw не печатаются.
+(defun sx:signature (value / code hash)
+  (setq hash 0)
+  (foreach code (vl-string->list (sx:str value)) (setq hash (rem (+ (* hash 131) code) 16000057)))
+  hash)
+(defun sx:row-state (d / line)
+  (setq line (sx:s (sx:c d sx:cLine)))
+  (list (sx:i d) (sx:u d) (1+ (sx:sheet (sx:i d))) (substr line 1 80)
+    (sx:signature (mapcar '(lambda (col) (sx:c d col)) '(17 18 19 20 21 22 38 63 64 77 78 88 89)))
+    (sx:signature (cons (sx:aux-for d) (mapcar '(lambda (col) (sx:c d col)) '(4 7 8 9 10 11 33 36 44 56 57 58 60 61 62 83 85 86))))
+    (sx:signature (mapcar '(lambda (col) (sx:c d col)) '(15 16 34 35 40 51 59)))
+    (sx:signature (mapcar 'sx:node-find (sx:node-chain (sx:node-of d))))))
+(defun sx:snapshot (panel recs)
+  (list panel (sx:signature (list sx:summary sx:sources sx:feeds sx:cats sx:models))
+        (list (sx:page-params) sx:breaks (sx:signature (list sx:nodes sx:nodeLines)))
+        (mapcar 'sx:row-state recs)))
+(defun sx:row-delta (old new / reasons k tag)
+  (setq k 4)
+  (foreach tag (list (sx:ru '(1083 1080 1085 1080 1103)) (sx:ru '(1072 1087 1087 1072 1088 1072 1090)) (sx:ru '(1082 1072 1085 1072 1083 32 1080 1083 1080 32 1082 1083 1077 1084 1084 1072)) (sx:ru '(1091 1079 1077 1083)))
+    (if (/= (nth k old) (nth k new)) (setq reasons (cons tag reasons)))
+    (setq k (1+ k)))
+  (if (or (/= (cadr old) (cadr new)) (/= (nth 2 old) (nth 2 new)))
+    (setq reasons (cons (strcat (sx:ru '(1083 1080 1089 1090 32)) (itoa (nth 2 old)) " -> " (itoa (nth 2 new))) reasons)))
+  (if (/= (nth 3 old) (nth 3 new))
+    (setq reasons (cons (strcat (nth 3 old) " -> " (nth 3 new)) reasons)))
+  (sx:join-sep (reverse reasons) ", "))
+(defun sx:diff (old new / before after row hit out)
+  (if (and old (= (car old) (car new)))
+    (progn
+      (setq before (nth 3 old) after (nth 3 new))
+      (foreach row after
+        (setq hit (assoc (car row) before))
+        (cond ((null hit) (setq out (cons (list "+" row (sx:ru '(1076 1086 1073 1072 1074 1083 1077 1085 1086))) out)))
+              ((not (equal row hit)) (setq out (cons (list "~" row (sx:row-delta hit row)) out)))))
+      (foreach row before
+        (if (not (assoc (car row) after)) (setq out (cons (list "-" row (sx:ru '(1091 1076 1072 1083 1077 1085 1086))) out))))
+      (reverse out))))
+(defun sx:change-text (item / row)
+  (setq row (cadr item))
+  (strcat (car item) (sx:ru '(32 1051 1080 1089 1090 32)) (itoa (nth 2 row)) (sx:ru '(44 32 1084 1077 1089 1090 1086 32)) (itoa (1+ (car row))) "  " (nth 3 row) "  " (caddr item)))
+(defun sx:announce (s) (princ (strcat "\n" s)) (sx:log s))
+(defun sx:show-diff (old new diff / i row lastpage pages)
+  (foreach row (nth 3 new)
+    (if (/= lastpage (nth 2 row))
+      (setq lastpage (nth 2 row) pages (cons (strcat (itoa lastpage) " -> " (itoa (1+ (car row)))) pages))))
+  (sx:announce (strcat (car new) (sx:ru '(46 32 1051 1080 1089 1090 32 45 62 32 1087 1077 1088 1074 1086 1077 32 1084 1077 1089 1090 1086 46 32)) (sx:join-sep (reverse pages) ", ")))
+  (if (or (not old) (/= (car old) (car new)))
+    (sx:announce (sx:ru '(1057 1085 1080 1084 1082 1072 32 1077 1097 1105 32 1085 1077 1090 46 32 1055 1077 1088 1074 1086 1077 32 1087 1086 1083 1085 1086 1077 32 1087 1086 1089 1090 1088 1086 1077 1085 1080 1077 32 1089 1086 1093 1088 1072 1085 1080 1090 32 1086 1089 1085 1086 1074 1091 32 1076 1083 1103 32 1089 1088 1072 1074 1085 1077 1085 1080 1103 46)))
+    (progn
+      (if (/= (cadr old) (cadr new)) (sx:announce (sx:ru '(1048 1079 1084 1077 1085 1077 1085 1099 32 1080 1090 1086 1075 1080 44 32 1074 1074 1086 1076 1099 32 1080 1083 1080 32 1089 1087 1088 1072 1074 1086 1095 1085 1080 1082 32 1084 1086 1076 1091 1083 1077 1081 46))))
+      (if (not (equal (caddr old) (caddr new))) (sx:announce (sx:ru '(1048 1079 1084 1077 1085 1077 1085 1072 32 1088 1072 1079 1073 1080 1074 1082 1072 32 1080 1083 1080 32 1089 1090 1088 1091 1082 1090 1091 1088 1072 32 1091 1079 1083 1086 1074 46))))
+      (sx:announce (strcat (sx:ru '(1048 1079 1084 1077 1085 1077 1085 1086 32 1084 1077 1089 1090 32 8212 32)) (itoa (length diff)) (sx:ru '(46 32 1047 1077 1083 1105 1085 1099 1081 32 43 44 32 1078 1105 1083 1090 1099 1081 32 126 44 32 1082 1088 1072 1089 1085 1099 1081 32 45 46))))
+      (setq i 0)
+      (foreach item diff
+        (if (< i 30) (sx:announce (sx:change-text item)) (sx:log (sx:change-text item)))
+        (setq i (1+ i)))
+      (if (> i 30) (sx:announce (sx:ru '(1055 1086 1083 1085 1099 1081 32 1089 1087 1080 1089 1086 1082 32 1074 32 83 88 95 108 111 103 46 116 120 116 46)))))))
+(defun sx:highlight (pt step changes / item color x y pt1 pt2 pt3 pt4)
+  (redraw)
+  (foreach item changes
+    (setq color (cond ((= (car item) "+") 3) ((= (car item) "-") 1) (T 2))
+          x (+ (car pt) (cadr (cadr item))) y (cadr pt)
+          pt1 (trans (list (- x (* 0.46 step)) (- y 1.0) (caddr pt)) 0 1)
+          pt2 (trans (list (+ x (* 0.46 step)) (- y 1.0) (caddr pt)) 0 1)
+          pt3 (trans (list (+ x (* 0.46 step)) (+ y 221.0) (caddr pt)) 0 1)
+          pt4 (trans (list (- x (* 0.46 step)) (+ y 221.0) (caddr pt)) 0 1))
+    (grdraw pt1 pt2 color) (grdraw pt2 pt3 color) (grdraw pt3 pt4 color) (grdraw pt4 pt1 color)))
+(defun c:SXCHANGES ( / changes)
+  (if (and (setq changes (vlax-ldata-get "SX_Schema" "changes")) (caddr changes))
+    (progn
+      (foreach item (caddr changes) (princ (strcat "\n" (sx:change-text item))))
+      (apply 'sx:highlight changes))
+    (princ (strcat "\n" (sx:ru '(1053 1077 1090 32 1086 1090 1084 1077 1095 1077 1085 1085 1099 1093 32 1080 1079 1084 1077 1085 1077 1085 1080 1081 46 32 1044 1083 1103 32 1089 1088 1072 1074 1085 1077 1085 1080 1103 32 1089 32 69 120 99 101 108 32 1074 1099 1087 1086 1083 1085 1080 1090 1077 32 83 88 80 82 69 86 73 69 87 46)))))
+  (princ))
+(defun c:SXPREVIEW () (sx:main 'preview) (princ))
+(defun sx:accept-update ( / answer)
+  (initget "Yes No")
+  (setq answer (getkword (strcat "\n" (sx:ru '(1055 1088 1080 1084 1077 1085 1080 1090 1100 32 1080 1079 1084 1077 1085 1077 1085 1080 1103 63 32)) "[Yes/No] <Yes>: ")))
+  (/= answer "No"))
+;;; Пакет читает сохранённую книгу в собственном Excel. При замечаниях не меняет DWG.
+(defun sx:batch-update ( / result sx:batch oldcmd oldscale)
+  (setq oldcmd (getvar "CMDECHO") oldscale (getvar "CANNOSCALE") sx:batch T sx:batch-message nil result (vl-catch-all-apply 'sx:main (list T)))
+  (if (vl-catch-all-error-p result)
+    (progn
+      (vl-catch-all-apply 'sx:xl-release nil)
+      (vl-catch-all-apply 'sx:lib-close nil)
+      (if oldcmd (setvar "CMDECHO" oldcmd))
+      (if (and oldscale (/= oldscale (getvar "CANNOSCALE"))) (sx:anno-back oldscale))
+      (if (not sx:batch-message) (setq sx:batch-message (strcat sx:stage ": " (vl-catch-all-error-message result))))
+      (setq result nil)))
+  (if (null sx:batch-message)
+    (setq sx:batch-message (cond (sx:errs (car sx:errs)) (result "OK") (T (strcat "Stopped: " sx:stage)))))
+  (if (and result (not sx:errs)) T nil))
+
+
 ;;; ---------------------------------------------------------------- команда
 (if (null sx:do-clear) (setq sx:do-clear T))
 
 (defun c:SXDRAW () (sx:main nil))
-(defun c:SXUPDATE () (sx:main T))
+(defun c:SXUPDATE () (sx:main T) (princ))
 (defun c:SXUPDSEL () (sx:main 'sel))
 (defun c:SXUPDSHEET () (sx:main 'sheet))
 
@@ -2632,7 +3206,10 @@
 (defun sx:save-params (panel)
   (vlax-ldata-put "SX_Schema" "xls" sx:path)
   (vlax-ldata-put "SX_Schema" "panel" panel)
-  (vlax-ldata-put "SX_Schema" "sheet" (car (nth sx:si sx:sheets)))
+  (vlax-ldata-put "SX_Schema" "sheet" sx:saved-sheet)
+  (vlax-ldata-put "SX_Schema" "pt" sx:inspt)
+  (vlax-ldata-put "SX_Schema" "pages" (sx:page-params))
+  (vlax-ldata-put "SX_Schema" "breaks" sx:breaks)
   (if sx:lib (vlax-ldata-put "SX_Schema" "lib" sx:lib)))
 
 ;;; SXUPDATE: взять всё из чертежа без окна; T = готово к построению
@@ -2648,6 +3225,8 @@
      (princ (strcat "\nSXUPDATE: file not found: " xls)) nil)
     ((not (sx:open-wb xls))
      (princ (strcat "\nSXUPDATE: cannot open " xls)) nil)
+    ((and sht (not (assoc sht sx:sheets)))
+     (princ (strcat "\nSXUPDATE: sheet not found: " sht)) nil)
     (T
      (if (and sht (setq p (assoc sht sx:sheets)))
        (progn (setq sx:si (vl-position p sx:sheets)) (sx:load-panels)))
@@ -2656,10 +3235,21 @@
               (princ (strcat "\nSXUPDATE: " xls " / " pan)) T)
        (progn (princ (strcat "\nSXUPDATE: panel not found in table: " pan)) nil)))))
 
-(defun sx:main (upd / *error* data recs panel pos i row draw oldcmd maxi sym probs xrow ridx pick dkeys ndel sx:retained)
+;;; v3.28: ваши блоки (QF1, XT, «Привод»…) аннотативные — при масштабе аннотаций не 1:1 (напр. 1:1,5) AutoCAD
+;;; вставляет их крупнее: текст больше, автомат длиннее (УЗО уходит в модуль). На время построения — 1:1.
+(defun sx:anno-1to1 ( / old)
+  (setq old (getvar "CANNOSCALE"))
+  (if (and old (/= old "1:1") (not (vl-catch-all-error-p (vl-catch-all-apply 'setvar (list "CANNOSCALE" "1:1")))))
+    (progn (sx:log (strcat "CANNOSCALE " old " -> 1:1")) old)))
+(defun sx:anno-back (old)
+  (if old (vl-catch-all-apply 'setvar (list "CANNOSCALE" old))))
+
+(defun sx:main (upd / *error* sx:clear-panel sx:node-errors sx:node-groups sx:depth xnodes xaux sx:aux oldstate state changes
+                  sx:saved-sheet undo-open preview sx:breaks sx:auto data recs panel pos i row draw oldcmd maxi sym probs xrow ridx pick dkeys ndel oldanno sx:retained)
   (defun *error* (msg)
-    (if sx:doc (vl-catch-all-apply 'vla-endundomark (list sx:doc)))
+    (if (and sx:doc undo-open) (vl-catch-all-apply 'vla-endundomark (list sx:doc)))
     (if oldcmd (setvar "CMDECHO" oldcmd))
+    (sx:anno-back oldanno)
     (vl-catch-all-apply 'sx:xl-release nil)
     (vl-catch-all-apply 'sx:lib-close nil)
     (if (not (member msg '("Function cancelled" "quit / exit abort")))
@@ -2668,7 +3258,7 @@
         (princ (strcat "\nSXDRAW error at [" sx:stage "]: " msg))
         (vl-catch-all-apply 'sx:logdump nil)))
     (princ))
-  (setq sx:logl nil sx:errs nil
+  (setq sx:logl nil sx:errs nil sx:heat-mods nil
         sx:bbcache nil sx:cccache nil sx:blkcache nil sx:qfvis nil sx:bbctx "" sx:pecache nil sx:nopos nil
         sx:part (member upd '(sel sheet)) sx:onlyP nil sx:onlyG nil sx:onlyM nil sx:onlyS nil)
   (sx:stg "init")
@@ -2679,7 +3269,9 @@
         sx:ms (vla-get-modelspace sx:doc)
         oldcmd (getvar "CMDECHO"))
   (setvar "CMDECHO" 0)
-  (setq sx:inspt (vlax-ldata-get "SX_Schema" "pt"))
+  (setq sx:inspt (vlax-ldata-get "SX_Schema" "pt") preview (= upd 'preview))
+  (sx:page-load upd)
+  (if upd (setq sx:do-clear T))
   (if (null sx:lib) (setq sx:lib (getenv "SX_LibDwg")))
   (sx:lib-fix)   ; нет файла -> SX_База_блоков.dwg (видно в окне)
   ;; SXUPDSEL: сначала выбор, Excel открывается только если есть что обновлять
@@ -2700,7 +3292,10 @@
   (if upd
     (progn
       (sx:stg "update params")
-      (if (not (sx:load-params)) (progn (sx:xl-release) (setvar "CMDECHO" oldcmd) (exit))))
+      (if (not (sx:load-params))
+        (progn
+          (if sx:batch (setq sx:batch-message (if sx:open-err sx:open-err (sx:ru '(1055 1088 1086 1074 1077 1088 1100 1090 1077 32 1087 1088 1080 1074 1103 1079 1082 1091 32 68 87 71 44 32 1082 1085 1080 1075 1091 44 32 1083 1080 1089 1090 32 1080 32 1097 1080 1090 46 32 1042 1099 1087 1086 1083 1085 1080 1090 1077 32 83 88 68 82 65 87 46)))))
+          (sx:xl-release) (setvar "CMDECHO" oldcmd) (exit))))
     (progn
       (sx:stg "open last xlsx")
       (if (and (getenv "SX_LastXls") (findfile (getenv "SX_LastXls")))
@@ -2717,17 +3312,14 @@
       (setq sx:pi (vl-position (car (car pick)) sx:panels))
       (progn (princ (strcat "\n" (sx:ru '(1065 1080 1090 32 1080 1079 32 1084 1077 1090 1086 1082 32 1085 1077 32 1085 1072 1081 1076 1077 1085 32 1074 32 1090 1072 1073 1083 1080 1094 1077 58 32)) (car (car pick))))
              (sx:xl-release) (setvar "CMDECHO" oldcmd) (exit))))
-  (setq panel (nth sx:pi sx:panels) sx:tagpanel (if panel panel ""))
-  (if panel (setenv "SX_LastPanel" panel))
-  (setenv "SX_LastXls" sx:path)
-  (sx:save-params panel)
+  (setq panel (nth sx:pi sx:panels) sx:tagpanel (if panel panel "") sx:clear-panel (if upd panel))
+  (setq sx:saved-sheet (car (nth sx:si sx:sheets)))
   ;; система координат: вдоль X, вверх Y
   (setq sx:P0 sx:inspt sx:R '(1.0 0.0) sx:D '(0.0 1.0) sx:ang 0.0)
-  (setq sx:style (sx:ensure-style))
-  (sx:log (strcat "style=" sx:style))
   (sx:stg "read excel")
   (setq data (sx:read-data))
-  (setq sx:wbsaved (sx:wb-saved))
+  (setq sx:wbsaved (sx:wb-saved) xnodes (sx:panel-rows panel (sx:ru '(1059 1079 1083 1099 95 1089 1093 1077 1084 1099)))
+        xaux (sx:panel-rows panel (sx:ru '(1044 1086 1087 95 1082 1086 1085 1090 1072 1082 1090 1099))))
   (setq sx:summary (sx:read-summary panel))
   (setq sx:sources (vl-catch-all-apply 'sx:read-sources (list panel)))
   (if (vl-catch-all-error-p sx:sources) (setq sx:sources nil sx:cats nil))
@@ -2757,9 +3349,22 @@
         (setq sx:nopos (append sx:nopos (list xrow))))))
   (setq recs (vl-sort recs '(lambda (a b) (< (car a) (car b)))))
   ;; v3.25: узлы каскада из программы «Объект» (<книга>.nodes.txt): линии узла — на его шину
-  (sx:nodes-read panel)
-  (if sx:nodeLines (setq recs (sx:nodes-apply recs)))
+  (if xnodes (sx:parse-nodes xnodes) (sx:nodes-read panel))
+  (sx:aux-bind xaux recs)
+  (setq recs (sx:node-bind recs)
+        sx:breaks (if sx:auto (sx:page-plan recs))
+        recs (mapcar 'sx:layout-row recs)
+        oldstate (vlax-ldata-get "SX_Schema" "snapshot331")
+        state (sx:snapshot panel recs)
+        changes (sx:diff oldstate state))
+  (if (and sx:part (or (and oldstate (not (equal (caddr oldstate) (caddr state))))
+                       (and (null oldstate) (or sx:breaks sx:nodes))))
+    (sx:node-problem (sx:ru '(1056 1072 1079 1073 1080 1074 1082 1072 32 1080 1083 1080 32 1091 1079 1083 1099 32 1080 1079 1084 1077 1085 1080 1083 1080 1089 1100 46 32 1058 1088 1077 1073 1091 1077 1090 1089 1103 32 1087 1086 1083 1085 1086 1077 32 1086 1073 1085 1086 1074 1083 1077 1085 1080 1077 32 83 88 85 80 68 65 84 69 46))))
+  (if (> sx:depth 2)
+    (sx:announce (sx:ru '(1055 1083 1086 1090 1085 1099 1081 32 1082 1072 1089 1082 1072 1076 46 32 1055 1088 1086 1074 1077 1088 1100 1090 1077 32 1087 1086 1076 1087 1080 1089 1080 32 1074 1083 1086 1078 1077 1085 1085 1099 1093 32 1091 1079 1083 1086 1074 32 1087 1077 1088 1077 1076 32 1087 1077 1095 1072 1090 1100 1102 46))))
   (setq draw (vl-remove-if-not '(lambda (d) (sx:is1 d sx:cDraw)) recs))
+  (sx:node-check-order draw)
+  (sx:heat-index draw)
   (sx:log (strcat "recs=" (itoa (length recs)) " draw=" (itoa (length draw))))
   (if sx:part
     (progn
@@ -2774,22 +3379,37 @@
                     (sx:validate panel (vl-remove-if-not '(lambda (d) (sx:wantP (sx:i d))) recs)
                                        (vl-remove-if-not '(lambda (d) (sx:wantP (sx:i d))) draw)))
                   (sx:validate panel recs draw)))
-  (if probs
+  (if (or preview (= upd T))
     (progn
-      (sx:report probs)
-      (if (not (sx:ask-go))
+      (sx:show-diff oldstate state changes)
+      (if (and changes (not sx:batch)) (sx:highlight sx:P0 *sx-step* changes))))
+  (if (and upd (not sx:part) (not draw)) (sx:node-problem (sx:ru '(1053 1077 1090 32 1089 1090 1088 1086 1082 32 1076 1083 1103 32 1086 1073 1085 1086 1074 1083 1077 1085 1080 1103 46 32 1055 1088 1086 1074 1077 1088 1100 1090 1077 32 1089 1090 1086 1083 1073 1094 1099 32 65 44 32 66 32 1080 32 66 68 46))))
+  (setq probs (append sx:node-errors probs))
+  (if probs (sx:report probs) (sx:log "check: OK"))
+  (if (or preview sx:node-errors (and sx:batch probs)
+          (and (not sx:batch) (cond (probs (not (sx:ask-go))) ((= upd T) (not (sx:accept-update))))))
+    (progn
+      (if sx:batch (setq sx:batch-message (car probs)))
+      (if (not preview)
         (progn
-          (sx:log "check: cancelled by user")
-          (sx:lib-close)
-          (setvar "CMDECHO" oldcmd)
-          (sx:logdump)
-          (princ (strcat "\n" (sx:ru '(1054 1090 1084 1077 1085 1077 1085 1086 32 1087 1086 1089 1083 1077 32 1087 1088 1086 1074 1077 1088 1082 1080 44 32 1095 1077 1088 1090 1105 1078 32 1085 1077 32 1080 1079 1084 1077 1085 1105 1085 46))))
-          (exit))))
-    (sx:log "check: OK"))
+          (redraw)
+          (sx:announce (sx:ru '(1054 1073 1085 1086 1074 1083 1077 1085 1080 1077 32 1086 1090 1084 1077 1085 1077 1085 1086 46 32 1063 1077 1088 1090 1105 1078 32 1085 1077 32 1080 1079 1084 1077 1085 1105 1085 46)))))
+      (sx:lib-close)
+      (setvar "CMDECHO" oldcmd)
+      (sx:logdump)
+      nil)
+    (progn
   ;; рисуем
   (if (/= (vla-get-name sx:doc) (getvar "DWGNAME"))
     (progn (sx:log "Drawing switched before generation; no objects changed.") (setvar "CMDECHO" oldcmd) (exit)))
+  (if (not sx:batch) (redraw))
   (vla-startundomark sx:doc)
+  (setq undo-open T)
+  (if (not sx:batch)
+    (progn (if panel (setenv "SX_LastPanel" panel)) (setenv "SX_LastXls" sx:path)))
+  (setq sx:style (sx:ensure-style))
+  (sx:log (strcat "style=" sx:style))
+  (setq oldanno (sx:anno-1to1))
   ;; Adopt the matching manual sample before clearing generated geometry.
   (sx:mark-legacy-copies)
   (sx:layers) (sx:summary-capture)
@@ -2803,7 +3423,7 @@
   (sx:stg "roles") (sx:roles)
   (sx:stg "make-blocks") (sx:make-blocks T)
   (sx:lib-fix)
-  (if (and sx:lib (/= sx:lib "")) (setenv "SX_LibDwg" sx:lib))
+  (if (and (not sx:batch) sx:lib (/= sx:lib "")) (setenv "SX_LibDwg" sx:lib))
   (sx:stg "import-blocks")
   (setq sx:custom nil)
   (foreach d draw
@@ -2831,7 +3451,17 @@
   (sx:stg "summary") (sx:try 'sx:draw-summary "summary")
   (sx:stg "sources") (sx:try 'sx:draw-sources "sources")
   (sx:stg "done")
+  (if (not sx:part)
+    (progn
+      (sx:save-params panel)
+      (if (null sx:errs)
+        (progn
+          (vlax-ldata-put "SX_Schema" "snapshot331" state)
+          (vlax-ldata-put "SX_Schema" "changes" (list sx:P0 *sx-step* changes))))))
+  (sx:anno-back oldanno)
   (vla-endundomark sx:doc)
+  (setq undo-open nil)
+  (if (and (= upd T) (not sx:batch) changes (not sx:errs)) (sx:highlight sx:P0 *sx-step* changes))
   (setvar "CMDECHO" oldcmd)
   ;; v3.26: отметка построения для программы «Объект» (контроль актуальности схемы)
   (if (and (not sx:part) (null sx:errs) panel)
@@ -2849,8 +3479,7 @@
       (princ (strcat "\nErrors: " (itoa (length sx:errs))))
       (foreach e (reverse sx:errs) (princ (strcat "\n  " e)))))
   (sx:logdump)
-  (princ))
+  (if sx:batch (not sx:errs) (princ)))))
 
-(princ (strcat "\n" (sx:ru '(83 88 95 83 99 104 101 109 97 32 118 51 46 49 55 32 1079 1072 1075 1088 1091 1078 1077 1085 32 40 1074 1072 1096 1080 32 1073 1083 1086 1082 1080 41 58 32 83 88 68 82 65 87 32 8212 32 1087 1086 1089 1090 1088 1086 1080 1090 1100 32 1089 1093 1077 1084 1091 44 32 83 88 67 76 69 65 82 32 8212 32 1089 1090 1077 1088 1077 1090 1100 46))))
-(princ (strcat "\n[SX_Schema " sx:ver "] SXDRAW / SXUPDATE / SXUPDSEL / SXUPDSHEET / SXCLEAR"))
+(princ (strcat "\n[SX_Schema " sx:ver "] SXDRAW / SXUPDATE / SXUPDSEL / SXUPDSHEET / SXPREVIEW / SXCHANGES / SXPAGINATE / SXCLEAR"))
 (princ)

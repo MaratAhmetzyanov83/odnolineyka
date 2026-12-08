@@ -153,8 +153,12 @@ namespace SXTools
                     Btn.L("Обновить", "SXUPDATE", gRefresh, "SXUPDATE — перерисовать по книге"),
                     Btn.S("Выбранное", "SXUPDSEL", gSelect, "SXUPDSEL — обновить только выделенные места"),
                     Btn.S("Лист", "SXUPDSHEET", gPage, "SXUPDSHEET — обновить лист целиком"),
+                    Btn.S("Изменения", "SXPREVIEW", gSelect, "SXPREVIEW — показать изменения до обновления"),
+                    Btn.S("Подсветка", "SXCHANGES", gEdit, "SXCHANGES — последнее обновление"),
+                    Btn.S("Разбивка", "SXPAGINATE", gPage, "SXPAGINATE — настроить листы"),
                 },
                 new[] {
+                    Btn.S("Типовой узел", "SXDETAIL", gAdd, "SXDETAIL — KV, УЗИП, ИБП с байпасом"),
                     Btn.S("Блоки", "SXBLOCKS", gBlocks, "SXBLOCKS"),
                     Btn.S("Очистить", "SXCLEAR", gErase, "SXCLEAR — стереть схему"),
                 }));
@@ -166,6 +170,8 @@ namespace SXTools
                     Btn.S("Править", "CPEDIT", gEdit, "CPEDIT"),
                 },
                 new[] {
+                    Btn.S("Проверить рейки", "CPCHECK", gSelect, "CPCHECK — проверить заполнение"),
+                    Btn.S("Обновить все", "CPUPDATEALL", gRefresh, "CPUPDATEALL — все привязанные компоновки"),
                     Btn.S("Разбить", "CPEXPLODE", gCut, "CPEXPLODE"),
                     Btn.S("Удалить", "CPDELETE", gDelete, "CPDELETE"),
                 }));
