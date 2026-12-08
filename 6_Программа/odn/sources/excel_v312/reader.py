@@ -6,9 +6,11 @@
 from __future__ import annotations
 
 import os
+import re
 import sys
 import typing
 import warnings
+from collections import Counter
 
 from ...core import model as M
 from ..base import Source, register
@@ -128,6 +130,114 @@ def _kj_rows(ws) -> list:
     return out
 
 
+_HB_MODEL = re.compile(r"ZCL[68]HT?230|HEATINGBOX")
+_HB_NUMBER = re.compile(r"[+\-]?(?:\d+(?:\.\d*)?|\.\d+)")
+
+
+class _HBError(ValueError):
+    """Ошибка выпуска КЖ. Остальные данные щита по-прежнему доступны."""
+
+    def __init__(self, message, panel, sheet, col, row):
+        super().__init__(message)
+        self.panel, self.cell = panel, (sheet, col, row)
+
+
+def _hb_val(value):
+    """Числовая часть в начале строки, как Val в SX_KJ.bas (после длины бывает потеря напряжения)."""
+    match = _HB_NUMBER.match(value.strip())
+    return float(match[0]) if match else 0
+
+
+def _hb_cables(rows: list, odn: Rows) -> list:
+    """Общие кабели HeatingBOX по SX_KJ.HBCables. Строки нагрузок и исходный КЖ не меняем."""
+    settings, modules = {}, {}
+    for i in odn.data():
+        if txt(odn.get(i, "CL")).upper() not in ("HB", "HEATINGBOX"):
+            continue
+        panel = txt(odn.get(i, X.ODN_PANEL))
+        key = panel, txt(odn.get(i, X.ODN_FIELDS["scheme.place"]))
+        if key in settings:
+            raise _HBError(f"Повтор HeatingBOX в строке {i}.", panel, X.ODN, "CL", i)
+        settings[key] = i
+
+    # Модель бывает только на первой строке модуля. У последующих строк остаётся обозначение AH.
+    module_rows = {}
+    for i in odn.data():
+        module = txt(odn.get(i, "AH"))
+        if not module:
+            continue
+        panel = txt(odn.get(i, X.ODN_PANEL))
+        module_rows[i] = key = panel, module
+        if key not in modules and any(_HB_MODEL.search(re.sub(r"[ \t_-]", "", txt(odn.get(i, col)).upper()))
+                                      for col in ("AI", "L")):
+            modules[key] = settings.pop((panel, txt(odn.get(i, X.ODN_FIELDS["scheme.place"]))), 0)
+    if settings:
+        (panel, place), i = next(iter(settings.items()))
+        raise _HBError(f"Проверьте первое место HeatingBOX «{place}» в щите «{panel}».", panel, X.ODN, "CL", i)
+    if not modules:
+        return rows
+
+    groups, heads = {}, {}
+    for i, module in module_rows.items():
+        if module not in modules:
+            continue
+        panel, _ = module
+        reg = modules[module]
+        mode = txt(odn.get(reg, "CQ"))
+        if mode == "1":
+            continue
+        if mode not in ("", "4"):
+            raise _HBError("Режим кабеля HeatingBOX должен быть 1 или 4.", panel, X.ODN, "CQ", reg)
+        line = txt(odn.get(i, X.ODN_LINE))
+        if (not line or txt(odn.get(i, "BD")) != "1" or txt(odn.get(i, "AY")) != "1"
+                or txt(odn.get(i, "BG")) in ("R", "=")):
+            continue
+        channel = round(_hb_val(txt(odn.get(i, "O"))))
+        if not 1 <= channel <= 8:
+            continue
+        key = panel, line
+        if key in groups:
+            raise _HBError(f"Повтор линии HeatingBOX «{line}» в щите «{panel}».", panel, X.ODN, X.ODN_LINE, i)
+        # Резерв внутри четвёрки не сдвигает границу кабелей 1–4 и 5–8.
+        bundle = module, (channel - 1) // 4
+        groups[key] = bundle
+        heads.setdefault(bundle, key)
+
+    keys = [(txt(r[1]), txt(r[0])) for r in rows]
+    # Ведомые «+» могут отсутствовать в КЖ или быть исключены из него. Считаем каналы схемы.
+    counts = Counter(groups.values())
+    present = set(keys)
+    result = []
+    for key, row in zip(keys, rows):
+        if key not in groups:
+            result.append(row)
+            continue
+        bundle = groups[key]
+        panel, line = heads[bundle]
+        if (panel, line) not in present:
+            raise _HBError(f"КЖ не содержит начало общего кабеля «{line}».", panel, X.KJ, _letters(X.KJ_COL), X.KJ_FIRST)
+        if key != heads[bundle]:
+            continue
+        module, branch = bundle
+        first = modules[module]
+        label_row = first + branch
+        desc = ""
+        if first and module_rows.get(label_row) == module:
+            desc = txt(odn.get(label_row, "CR"))
+        cable = list(row)    # маркировка, трасса и длина первой рабочей линии
+        if desc:
+            parts = re.split(" L=", desc, maxsplit=1, flags=re.IGNORECASE)
+            cable[3] = parts[0].strip()
+            if len(parts) == 2:
+                cable[7] = _hb_val(parts[1].replace(",", "."))
+                if cable[7] <= 0:
+                    raise _HBError(f"Проверьте длину общего кабеля «{line}».", panel, X.ODN, "CR", label_row)
+        if counts[bundle] > 1:
+            cable[2] = f"{txt(cable[2])} ({counts[bundle]} кан.)"
+        result.append(cable)
+    return result
+
+
 def _spec_sheet(ws) -> str:
     """Отпечаток листа «Спецификация» (значения B4:J160): меняли ли спецификацию (services.spec_stamp)."""
     import hashlib
@@ -158,12 +268,19 @@ class ExcelV312(Source):
                 doc.error = "не книга «Однолинейка»"
                 return doc
             sh = lambda n, m=X.LAST_ROW: Rows(wb[n] if n in wb.sheetnames else None, m)  # noqa: E731
-            src = sh(X.SRC)
-            _fill(doc, src, sh(X.ODN), sh(X.SPLIT), sh(X.NET, X.NET_ROWS))
+            src, odn = sh(X.SRC), sh(X.ODN)
+            _fill(doc, src, odn, sh(X.SPLIT), sh(X.NET, X.NET_ROWS))
             _load(doc, sh(X.LOAD))
             _low_current(doc, src)
             if X.KJ in wb.sheetnames:
                 doc.cable_journal = _kj_rows(wb[X.KJ])
+                try:
+                    doc.cable_journal = _hb_cables(doc.cable_journal, odn)
+                except _HBError as e:
+                    panel = next((p for p in doc.panels if p.name == e.panel), next(iter(doc.panels), None))
+                    if panel:
+                        panel.notes.append(M.Note(2, str(e), "КЖ", _ref(doc, *e.cell)))
+                        panel.result.errors += 1
             if X.SPEC in wb.sheetnames:
                 doc.spec_sheet = _spec_sheet(wb[X.SPEC])
         finally:

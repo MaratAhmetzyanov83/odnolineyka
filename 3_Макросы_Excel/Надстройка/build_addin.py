@@ -26,6 +26,7 @@ RIBBON = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
     <tabs>
       <tab id="sxTabOdn" label="Однолинейка">
         <group id="sxWork0" label="Проектирование">
+          <button id="sxRowNodes" label="Узлы в строках" size="large" imageMso="TableInsert" onAction="SX_OnAction" supertip="Перейти к полям узла на выбранной строке Однолинейки. Повторное нажатие возвращает к началу строки."/>
           <button id="sxStart" label="Начать работу" size="large" imageMso="Help" onAction="SX_OnAction" supertip="Порядок действий и переходы по листам"/>
           <button id="sxFollowLine" label="К линии" imageMso="HyperlinkInsert" onAction="SX_OnAction" supertip="Перейти из схемы к исходным данным этой линии и обратно"/>
           <button id="sxAddContact" label="Доп. контакт" imageMso="TableInsert" onAction="SX_OnAction" supertip="НО, НЗ или переключающий контакт к выбранному автомату или дифавтомату"/>
@@ -172,7 +173,7 @@ def build(out=DEFAULT_OUT):
     out = os.path.abspath(out)
     tmpdir = tempfile.mkdtemp()
     own = []                                     # свои модули (UTF-8) -> cp1251 + номера строк
-    for name in ("SX_Ribbon.bas", "SX_KJ.bas", "SX_Catalog.bas", "SX_Design.bas", "SX_Release.bas"):
+    for name in ("SX_Ribbon.bas", "SX_KJ.bas", "SX_Catalog.bas", "SX_Design.bas", "SX_Release.bas", "SX_Nodes.bas", "SX_RowNodes.bas"):
         with open(os.path.join(HERE, name), encoding="utf-8-sig") as f:
             txt = f.read().replace("\r\n", "\n").replace("\n", "\r\n")
         own.append(os.path.join(tmpdir, name))

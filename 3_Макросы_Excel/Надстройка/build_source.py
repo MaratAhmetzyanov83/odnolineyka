@@ -96,7 +96,7 @@ def build_bin(raw, folder):
             key = name.decode('cp1251')
             modules[key] = expand(read('VBA/'+key)[offset:])
     here = Path(__file__).parent
-    for name in ['SX_Spec', 'SX_Groups', 'SX_Ribbon', 'SX_KJ', 'SX_Catalog', 'SX_Release', 'SX_Design']:
+    for name in ['SX_Spec', 'SX_Groups', 'SX_Ribbon', 'SX_KJ', 'SX_Catalog', 'SX_Release', 'SX_Design', 'SX_Nodes', 'SX_RowNodes']:
         original = name in ('SX_Spec','SX_Groups')
         path = (here.parent if original else here) / (name+'.bas')
         txt = path.read_text(encoding='cp1251' if original else 'utf-8-sig').replace('\n','\r\n')

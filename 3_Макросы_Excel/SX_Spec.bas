@@ -17,6 +17,9 @@ Option Explicit
 '   1. Лист "Спецификация_авто" B4:J160 (черновик, формулы) переносится
 '      в лист "Спецификация" B4:J160 как ЗНАЧЕНИЯ (присваивание массива .Value,
 '      без буфера обмена). Форматы листа "Спецификация" не трогаются.
+'      Перед записью добавляются изделия из CL:CR листа «Однолинейка».
+'      Исходный черновик остаётся без изменений. Сводная вызывает SX_NodeSummary
+'      для отдельной расшифровки по щитам, без повторного прибавления к итогу.
 '   2. Скрытый лист "Спец_принятая" хранит последнее ПРИНЯТОЕ состояние
 '      (те же адреса B4:J160, значения как текст). A1 = метка, B1 = номер
 '      принятой ревизии, C1 = дата принятия.
@@ -44,6 +47,16 @@ Private Const SH_SNAP As String = "Спец_принятая"
 Private Const SH_LOG As String = "Изменения"
 Private Const SH_CAT As String = "Каталог"
 Private Const SH_ODN As String = "Однолинейка"
+
+Private Enum NodePart
+    npPanel = 0
+    npCode
+    npTitle
+    npModel
+    npQty
+    npLabels
+    npRows
+End Enum
 
 Private Const SHEET_PWD As String = "sx"       ' пароль защиты листов однолинейки
 Private Const ROW_FIRST As Long = 4            ' итоговая область B4:J160
@@ -150,6 +163,7 @@ Public Sub SX_UpdateSpec()
     Dim rev As Long
     Dim stamp As Date
     Dim ans As VbMsgBoxResult
+    Dim nodeMsg As String
 
     On Error Resume Next
     Set wb = ActiveWorkbook
@@ -185,6 +199,7 @@ Public Sub SX_UpdateSpec()
 
     ' --- читаем черновик одним массивом ---
     arr = wsSrc.Range(wsSrc.Cells(ROW_FIRST, COL_FIRST), wsSrc.Cells(ROW_LAST, COL_LAST)).Value
+    nodeMsg = MergeProjectNodes(wb, arr, Norm(wsSrc.Range("B3").Value2))
     lastRow = PrepareForWrite(arr, wsDst, nItems, nErr)
     warnText = Norm(wsSrc.Range("C1").Value)
     If InStr(1, warnText, "ВНИМАНИЕ", vbBinaryCompare) <> 1 Then warnText = ""
@@ -269,6 +284,7 @@ Public Sub SX_UpdateSpec()
     End If
     If nErr > 0 Then msg = msg & vbCrLf & vbCrLf & "Ячеек с ошибками в черновике: " & nErr & _
         " (записаны текстом #ОШИБКА) - проверьте «Спецификация_авто»."
+    If Len(nodeMsg) > 0 Then msg = msg & vbCrLf & vbCrLf & nodeMsg
     If Len(warnText) > 0 Then msg = msg & vbCrLf & vbCrLf & warnText
     msg = msg & vbCrLf & vbCrLf & "Сохраните книгу (Ctrl+S): снимок и журнал хранятся в ней."
     kind = 0
@@ -1068,4 +1084,262 @@ Private Sub SetLogStatus(ws As Worksheet, ByVal rev As Long, ByRef d As DiffResu
     ws.Range("A2").Value = "Принятая ревизия: " & rev & ". Непринятые отличия (строки «" & PENDING & _
         "»): изменено позиций " & d.NChanged & ", добавлено " & d.NNew & ", удалено " & d.NDel & _
         ". Обновлено " & Format$(stamp, "dd.mm.yyyy hh:nn") & ". Не сортируйте журнал."
+End Sub
+
+' =====================================================================
+' УЗЛЫ ПРОЕКТА. Книга остаётся источником. Пересчёт всегда от черновика.
+' =====================================================================
+Private Function NodeMap() As Object
+    Set NodeMap = CreateObject("Scripting.Dictionary")
+    NodeMap.CompareMode = vbTextCompare
+End Function
+
+Private Sub NodeProblem(ByVal text As String)
+    Err.Raise vbObjectError + 526, "SX_Spec", "Узлы на листе «" & SH_ODN & "». " & text
+End Sub
+
+Private Function NodeCount(ByVal v As Variant, ByVal address As String) As Double
+    If Norm(v) = "" Then
+        NodeCount = 3
+        Exit Function
+    End If
+    If Not IsNumeric(v) Then NodeProblem "Проверьте количество в " & address & "."
+    NodeCount = CDbl(v)
+    If NodeCount < 1 Or NodeCount <> Fix(NodeCount) Then NodeProblem "Нужно целое положительное количество в " & address & "."
+End Function
+
+Private Function NodeKey(ByVal code As String, ByVal title As String, ByVal model As String) As String
+    If code <> "" Then
+        NodeKey = "A" & code
+    Else
+        ' Без артикула нельзя объединять разные виды и исполнения.
+        NodeKey = "N" & title & vbTab & model
+    End If
+End Function
+
+Private Function NodeList(ByVal previous As String, ByVal item As String) As String
+    If previous = "" Then
+        NodeList = item
+    ElseIf item = "" Then
+        NodeList = previous
+    Else
+        NodeList = previous & ", " & item
+    End If
+End Function
+
+Private Sub NodeAdd(ByVal parts As Object, ByRef a As Variant, ByVal r As Long, ByVal offset As Long, ByVal artCol As Long, _
+                    ByVal title As String, ByVal labelCol As Long, ByVal modelCol As Long, Optional ByVal qty As Double = 1)
+    Dim idx As String, board As String, code As String, model As String, label As String, part As Variant
+    board = Norm(a(r, 1))
+    code = Norm(a(r, artCol))
+    If code = "-" Or code = "—" Then code = ""
+    If modelCol > 0 Then model = Norm(a(r, modelCol))
+    If labelCol > 0 Then label = Norm(a(r, labelCol))
+    If label = "" Then label = Norm(a(r, 2)) & ", место " & Norm(a(r, 3))
+    idx = board & vbTab & NodeKey(code, title, model)
+    If Not parts.Exists(idx) Then parts.Add idx, Array(board, code, title, model, 0#, "", "")
+    part = parts(idx)
+    part(npQty) = part(npQty) + qty
+    part(npLabels) = NodeList(part(npLabels), label)
+    part(npRows) = NodeList(part(npRows), CStr(r + offset))
+    parts(idx) = part
+End Sub
+
+' SX_NodeRows проверяет группы на «Однолинейке» и сохраняет номер первой строки группы.
+' Смещение в NodeAdd указывает физическую строку изделия для сверки с CN:CR.
+Private Function NodeParts(ByVal wb As Workbook) As Object
+    Dim parts As Object, a As Variant, r As Long
+    Set parts = NodeMap()
+    Set NodeParts = parts
+    a = SX_NodeRows(wb)
+    If IsEmpty(a) Then Exit Function
+    For r = 3 To UBound(a, 1)
+        Select Case Norm(a(r, 2))
+            Case "", "HB"   ' HeatingBOX уже учтён по модулю в L
+            Case "KV"
+                NodeAdd parts, a, r, 0, 15, "Автоматический выключатель", 7, 8
+                NodeAdd parts, a, r, 1, 14, "Реле напряжения", 4, 6
+            Case "UPS"
+                NodeAdd parts, a, r, 0, 14, "Автоматический выключатель", 4, 5
+                NodeAdd parts, a, r, 1, 18, "Клемма", 10, 0
+                NodeAdd parts, a, r, 2, 16, "Переключатель байпаса", 8, 0
+                NodeAdd parts, a, r, 3, 17, "Источник бесперебойного питания", 9, 0
+                NodeAdd parts, a, r, 4, 19, "Клемма", 11, 0
+                NodeAdd parts, a, r, 5, 15, "Автоматический выключатель", 6, 7
+            Case "SPD"
+                NodeAdd parts, a, r, 0, 14, "Предохранитель", 4, 5, NodeCount(a(r, 21), "CQ" & r)
+                NodeAdd parts, a, r, 1, 15, "Устройство защиты от импульсных перенапряжений", 6, 7, NodeCount(a(r, 22), "CQ" & (r + 1))
+            Case Else
+                NodeProblem "Проверьте тип узла в CL" & r & "."
+        End Select
+    Next r
+End Function
+
+' Однозначный индекс по коду. Несколько разных изделий на один артикул требуют проверки.
+Private Function NodeIndex(ByRef rows As Variant, ByVal codeCol As Long) As Object
+    Dim idx As Object, i As Long, code As String
+    Set idx = NodeMap()
+    For i = 1 To UBound(rows, 1)
+        code = Norm(rows(i, codeCol))
+        If code <> "" Then
+            If idx.Exists(code) Then
+                idx(code) = 0
+            Else
+                idx.Add code, i
+            End If
+        End If
+    Next i
+    Set NodeIndex = idx
+End Function
+
+Private Sub NodeUnit(ByVal unit As String, ByVal code As String)
+    Select Case LCase$(Replace(unit, ".", ""))
+        Case "", "шт", "штука", "штуч", "компл", "комплект", "ед"
+        Case Else
+            NodeProblem "Артикул " & code & " имеет единицу «" & unit & "». Проверьте соответствие изделию."
+    End Select
+End Sub
+
+Private Function MergeProjectNodes(ByVal wb As Workbook, ByRef arr As Variant, ByVal prefix As String) As String
+    Dim parts As Object, base As Object, catalog As Object, added As Object, notes As Object
+    Dim part As Variant, items As Variant, k As Variant, key As String, code As String
+    Dim r As Long, idx As Long, last As Long, missingRows As String
+    Dim missing As Double, total As Double, extra As String, note As String
+    Set parts = NodeParts(wb)
+    If parts.Count = 0 Then Exit Function
+    items = SheetOf(wb, SH_CAT).Range("A4:M500").Value2
+    Set catalog = NodeIndex(items, 8)
+    Set base = NodeIndex(arr, IX_ART)
+    Set added = NodeMap()
+    Set notes = NodeMap()
+    last = LastFilled(arr, UBound(arr, 1))
+    For Each k In parts.Keys
+        part = parts(k)
+        code = part(npCode)
+        key = NodeKey(code, part(npTitle), part(npModel))
+        If code = "" Then
+            missing = missing + part(npQty)
+            missingRows = NodeList(missingRows, part(npRows))
+        End If
+        If added.Exists(key) Then
+            r = added(key)
+        ElseIf code <> "" And base.Exists(code) Then
+            r = base(code)
+            If r = 0 Then NodeProblem "В черновике несколько строк с артикулом " & code & ". Сверьте «Каталог»."
+            NodeUnit Norm(arr(r, IX_UNIT)), code
+            If Not IsNumeric(arr(r, IX_QTY)) Then NodeProblem "Проверьте количество по артикулу " & code & " в черновике."
+            added.Add key, r
+        Else
+            last = last + 1
+            If last > UBound(arr, 1) Then NodeProblem "Не хватает места в B4:J160. Прежняя спецификация сохранена."
+            r = last
+            added.Add key, r
+            arr(r, IX_POS) = prefix & "." & r
+            arr(r, IX_NAME) = part(npTitle)
+            arr(r, IX_MODEL) = part(npModel)
+            arr(r, IX_ART) = code
+            arr(r, IX_UNIT) = "шт."
+            arr(r, IX_QTY) = 0#
+            If code <> "" And catalog.Exists(code) Then
+                idx = catalog(code)
+                If idx = 0 Then NodeProblem "В «Каталоге» несколько строк с артикулом " & code & ". Уточните изделие."
+                NodeUnit Norm(items(idx, 13)), code
+                If Norm(items(idx, 7)) <> "" Then
+                    ' Совпадение с формулами v3.12. D в черновике пусто, марка уже входит в G каталога.
+                    ' Иначе «Сводная» разделит один артикул из черновика и из узлов разных книг.
+                    arr(r, IX_NAME) = Norm(items(idx, 7))
+                    arr(r, IX_MODEL) = Empty
+                ElseIf Norm(items(idx, 3)) <> "" Then
+                    arr(r, IX_MODEL) = Norm(items(idx, 3))
+                End If
+                arr(r, 5) = Norm(items(idx, 2))
+                If Norm(items(idx, 13)) <> "" Then arr(r, IX_UNIT) = Norm(items(idx, 13))
+            End If
+        End If
+        arr(r, IX_QTY) = CDbl(arr(r, IX_QTY)) + part(npQty)
+        total = total + part(npQty)
+        notes(r) = NodeList(CStr(notes(r)), part(npPanel) & " +" & part(npQty))
+    Next k
+    For Each k In notes.Keys
+        r = CLng(k)
+        note = "Узлы. " & notes(k)
+        If Norm(arr(r, IX_ART)) = "" Then note = "Уточнить артикул. " & note
+        arr(r, 9) = NodeList(Norm(arr(r, 9)), note)
+    Next k
+    If missing > 0 Then
+        If Len(missingRows) > 160 Then missingRows = Left$(missingRows, InStrRev(missingRows, ", ", 160) - 1) & " и др."
+        extra = vbCrLf & "Уточните артикулы изделий на листе «" & SH_ODN & "», шт. " & missing & _
+                vbCrLf & "Столбец CP, строки " & missingRows
+    End If
+    MergeProjectNodes = "Изделий из узлов — " & total & "." & extra
+End Function
+
+Private Function NodeQuantities(ByVal ws As Worksheet) As Object
+    Dim a As Variant, i As Long, code As String, totals As Object
+    Set totals = NodeMap()
+    Set NodeQuantities = totals
+    If ws Is Nothing Then Exit Function
+    a = ws.Range("E4:H160").Value2
+    For i = 1 To UBound(a, 1)
+        code = Norm(a(i, 1))
+        If code <> "" And IsNumeric(a(i, 4)) Then totals(code) = CDbl(totals(code)) + CDbl(a(i, 4))
+    Next i
+End Function
+
+' Новая сводная читает итог «Спецификация» один раз. Здесь только расшифровка узлов по щитам.
+Public Sub SX_NodeSummary(ByVal wb As Workbook, ByVal report As Workbook)
+    Static lastReport As Workbook, processed As Object
+    Dim sheet As Worksheet, parts As Object, expected As Object, actual As Object
+    Dim n As Long, k As Variant, part As Variant, code As String, status As String
+    Dim rows() As Variant, i As Long
+    If report Is wb Then NodeProblem "Для сводной нужна отдельная книга."
+    If Not lastReport Is report Then
+        Set lastReport = report
+        Set processed = NodeMap()
+    End If
+    If processed.Exists(wb.FullName) Then Exit Sub
+    Set parts = NodeParts(wb)
+    If parts.Count = 0 Then Exit Sub
+    Set expected = NodeQuantities(SheetOf(wb, SH_SRC))
+    Set actual = NodeQuantities(SheetOf(wb, SH_DST))
+    For Each k In parts.Keys
+        part = parts(k)
+        code = part(npCode)
+        If code <> "" Then expected(code) = CDbl(expected(code)) + part(npQty)
+    Next k
+    Set sheet = SheetOf(report, "Узлы")
+    If sheet Is Nothing Then
+        Set sheet = report.Worksheets.Add(After:=report.Sheets(report.Sheets.Count))
+        sheet.Name = "Узлы"
+        sheet.Range("A1:I1").Value2 = Array("Книга", "Щит", "Артикул", "Изделие", "Исполнение", _
+            "По узлам щита, шт.", "Обозначения", "Строки листа «Однолинейка»", "Проверка по артикулу в книге")
+        sheet.Range("A1:I1").Font.Bold = True
+    End If
+    n = sheet.Cells(sheet.Rows.Count, 1).End(xlUp).Row + 1
+    ReDim rows(1 To parts.Count, 1 To 9)
+    For Each k In parts.Keys
+        part = parts(k)
+        code = part(npCode)
+        i = i + 1
+        If code = "" Then
+            status = "Уточнить артикул"
+        ElseIf Abs(CDbl(actual(code)) - CDbl(expected(code))) > 0.000001 Then
+            status = "Проверьте спецификацию. Нужно " & expected(code) & ", указано " & CDbl(actual(code))
+        Else
+            status = "Совпадает"
+        End If
+        rows(i, 1) = wb.Name
+        rows(i, 2) = part(npPanel)
+        rows(i, 3) = code
+        rows(i, 4) = part(npTitle)
+        rows(i, 5) = part(npModel)
+        rows(i, 6) = part(npQty)
+        rows(i, 7) = part(npLabels)
+        rows(i, 8) = part(npRows)
+        rows(i, 9) = status
+    Next k
+    sheet.Cells(n, 1).Resize(parts.Count, 5).NumberFormat = "@"
+    sheet.Cells(n, 7).Resize(parts.Count, 3).NumberFormat = "@"
+    sheet.Cells(n, 1).Resize(parts.Count, 9).Value2 = rows
+    processed.Add wb.FullName, True
 End Sub

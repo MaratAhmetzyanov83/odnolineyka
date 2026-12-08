@@ -1,5 +1,5 @@
 ;;; ============================================================================
-;;;  SX_Schema.lsp  v3.31 —  однолинейная схема из Excel на ВАШИХ блоках
+;;;  SX_Schema.lsp  v3.32 —  однолинейная схема из Excel на ВАШИХ блоках
 ;;;
 ;;;  Команды:
 ;;;    SXDRAW    — окно: файл Excel, лист «Однолинейка», щит, точка вставки,
@@ -35,13 +35,13 @@
 ;;; ============================================================================
 
 (vl-load-com)
-(setq sx:ver "v3.31")
+(setq sx:ver "v3.32")
 
 
 ;;; ---------------------------------------------------------------- настройки
 (if (null *sx-sheet*) (setq *sx-sheet* 17))   ; мест (столбцов) на один лист A3
 (if (null *sx-step*)  (setq *sx-step* 20.0))  ; шаг столбца, мм
-(setq *sx-range* "A3:CK1000")                  ; данные на листе «Однолинейка» (BY = «УГО (рус)», BZ = «слаботочн.», CE:CI = узел КМ, CJ:CK = ДСУП)
+(setq *sx-range* "A3:CR1000")                  ; «Однолинейка». CE:CI — узел КМ, CJ:CK — ДСУП, CL:CR — встроенные узлы
 (setq *sx-style* "SX_GOST")                    ; текстовый стиль схемы (создаётся/обновляется при каждом запуске)
 (setq *sx-face* "GOST 2.304 type A")           ; шрифт (имя гарнитуры, как в окне «Текстовые стили»)
 (setq sx:red-rgb 10033950 sx:red-aci 244)       ; тёмно-красный 153,27,30 (как БП в вашем DWG)
@@ -110,8 +110,11 @@
       ;; узел КМ (АПС), patch_km.py: CE имя шины KM-n, CG 1,1 x Iр шины, CH контактор, CI проверка
       sx:cKM 83 sx:cKMcur 85 sx:cKMmod 86 sx:cKMchk 87
       ;; ДСУП, patch_dsup.py: CJ 1 = линия от шины PE (РЕ, КУП), CK = от какой КУП (пусто = от шины)
-      sx:cCode 38 sx:cDsup 88 sx:cDsupFrom 89)
-(setq sx:cStat 31 sx:rowBase 3)   ; AE = status of the row; first Excel row of the range A3:BL
+      sx:cCode 38 sx:cDsup 88 sx:cDsupFrom 89
+      ;; CL — узел, CN — обозначение, CO — характеристика, CQ — количество, CR — подпись.
+      ;; Подсказка CM и артикул CP не участвуют в геометрии.
+      sx:cNode 90 sx:cTag 92 sx:cRating 93 sx:cQty 95 sx:cLabel 96)
+(setq sx:cStat 31 sx:rowBase 3)   ; AE = status of the row; first Excel row of the range A3:CR
 
 
 ;;; ---------------------------------------------------------------- утилиты
@@ -129,6 +132,16 @@
         (t "")))
 
 (defun sx:num (x) (vl-string-translate "." "," (sx:s x)))   ; число с запятой
+
+;;; Доли кВт выводим с точностью до ватта. DIMZIN может скрыть ноль перед запятой.
+(defun sx:power (x / value)
+  (if (and (numberp x) (> (abs x) 0.0) (< (abs x) 1.0))
+    (progn
+      (setq value (vl-string-translate "." "," (rtos (abs x) 2 (if (< (abs x) 0.001) 6 3))))
+      (if (vl-string-search "," value) (setq value (vl-string-right-trim ",0" value)))
+      (if (or (= value "") (= (substr value 1 1) ",")) (setq value (strcat "0" value)))
+      (if (< x 0.0) (strcat "-" value) value))
+    (sx:num x)))
 
 (defun sx:n (x)
   (cond ((numberp x) x)
@@ -190,7 +203,7 @@
       (if (and (> (cadr span) start) (< (cadr span) end) (>= (caddr span) end))
         (setq moved T end (cadr span)))))
   end)
-(defun sx:page-plan (recs / soft hard prev d i gid nd k spans maxpos start limit end delta cuts mkey mid)
+(defun sx:page-plan (recs / soft hard prev d i gid nd k spans maxpos start limit end delta cuts mkey mid hb)
   (setq start 0 delta 0 maxpos -1)
   (foreach d recs
     (setq i (sx:i d) maxpos (max i maxpos))
@@ -203,7 +216,10 @@
           (progn
             (if (/= mid (sx:s (sx:c d sx:cMod)))
               (setq mid (sx:s (sx:c d sx:cMod)) mkey (strcat "M|" (itoa i))))
-            (setq soft (sx:span-add mkey i soft)))
+            (setq soft (sx:span-add mkey i soft))
+            ;; Даже если целый модуль длиннее листа, по возможности не разрывать один кабель.
+            (if (and (sx:heat-model (sx:c d sx:cModel)) (setq hb (sx:heat-key d)))
+              (setq soft (sx:span-add (cons mkey hb) i soft))))
           (if (sx:content-p d) (setq mid nil)))
         (foreach nd (sx:node-chain (sx:node-of d))
           (setq soft (sx:span-add (strcat "N|" nd) i soft)))
@@ -444,7 +460,10 @@
       (if (setq val (assoc tag sx:cells))
         (progn
           (setq sx:bbctx (strcat name "|" tag))
-          (sx:attclamp a (cadr (sx:pt u (+ v (cadr val)))) (cadr (sx:pt u (+ v (caddr val)))))
+          ;; Правую часть подписи общего кабеля оставляем выше нижнего разветвления.
+          (sx:attclamp a (cadr (sx:pt u (+ v (if (and sx:hb-head (= tag "CAB2"))
+                                               (+ sx:hb-fan 0.8) (cadr val)))))
+                         (cadr (sx:pt u (+ v (caddr val)))))
           (setq sx:bbctx "")))))
   ob)
 
@@ -1315,7 +1334,7 @@
           (setq bare (1+ bare))))
       (list pans keys bare))))
 ;; что перестроить по выбранным кускам: ставит sx:onlyP/G/M, возвращает куски к удалению
-(defun sx:sel-units (keys draw / pl gl ml sl dk gid q mk i s insl)
+(defun sx:sel-units (keys draw / pl gl ml sl dk gid q mk i s insl hot)
   ;; ввод задаёт левый край шин/границ: обновлять вместе с его листом.
   (foreach d draw
     (if (and (sx:input-p d)
@@ -1340,6 +1359,14 @@
     (if (and (member (sx:i d) pl) (setq mk (sx:modkey d)) (not (member mk ml))) (setq ml (cons mk ml))))
   (foreach d draw
     (if (and (member (sx:modkey d) ml) (not (member (sx:i d) pl))) (setq pl (cons (sx:i d) pl))))
+  ;; Общая магистраль и отводы хранятся под разными R|i. Захватываем продолжение на другом листе.
+  (foreach d draw
+    (if (and (member (sx:i d) pl) (sx:heat d))
+      (setq hot (cons (sx:s (sx:c d sx:cMod)) hot))))
+  (if hot
+    (foreach d draw
+      (if (and (member (sx:s (sx:c d sx:cMod)) hot) (sx:modkey d) (not (member (sx:i d) pl)))
+        (setq pl (cons (sx:i d) pl)))))
   ;; автомат группы и модуль перерисовываются, если затронуто любое их место
   (foreach d draw
     (if (member (sx:i d) pl)
@@ -1429,7 +1456,8 @@
 (defun sx:summary-num (v / oldz text)
   ;; Два знака после запятой, как в Excel, независимо от DIMZIN чертежа.
   (setq oldz (getvar "DIMZIN")) (setvar "DIMZIN" 0)
-  (setq text (vl-string-translate "." "," (rtos v 2 2)))
+  (setq text (if (and (> (abs v) 0.0) (< (abs v) 0.01))
+               (sx:power v) (vl-string-translate "." "," (rtos v 2 2))))
   (setvar "DIMZIN" oldz)
   text)
 
@@ -1605,7 +1633,7 @@
             (setq start (1+ start)))))
         "automatic page padding"))
     (setq prev (cdr brk))))
-(defun sx:draw-table (recs / nm cab k kn kk ln cur)
+(defun sx:draw-table (recs / nm cab k kn kk ln cur sx:hb-head title)
   (sx:page-blanks)
   (if (and (sx:wantS 0) (sx:blk-p sx:bHEAD))
     (sx:ttry "H" (function (lambda () (sx:insv sx:bHEAD sx:vHeadDx 0.0 1.0 0.0 nil sx:TB))) "head"))
@@ -1613,7 +1641,8 @@
    (if (sx:wantP (sx:i d))
    (sx:ttry (strcat "T|" (itoa (sx:i d))) (function (lambda ()
     (setq nm (sx:wrap (sx:s (sx:c d sx:cName)) 20 3)
-          cab (if (sx:box-k-p d) "" (sx:s (sx:c d sx:cCab)))   ; v3.28: место «к» — в общем кабеле узла
+          sx:hb-head (sx:heat-trunk d)
+          cab (sx:row-cable d)
           k (vl-string-search " L=" cab))
     (if (= (length nm) 1) (setq nm (list "" (car nm))))
     (setq nm (list (sx:nth0 0 nm) (sx:nth0 1 nm) (sx:nth0 2 nm))
@@ -1627,9 +1656,11 @@
               ((= kk 1) (setq nm (list "" (sx:ru '(1056 1077 1083 1077 32 1040 1055 1057)) "") ln (sx:ru '(1056 1077 1083 1077))))
               (t (setq nm (list (sx:ru '(1050 1086 1085 1090 1072 1082 1090 1086 1088)) (sx:s (sx:c kn sx:cKMmod)) "")
                        ln (sx:kma-name kn) cur (sx:num (/ (sx:n (sx:c kn sx:cKMcur)) 1.1)))))))
+    (if (setq title (sxpr:caption (sx:i d)))
+      (setq ln (car title) nm (list "" (cadr title) "")))
     (sx:ins "SX_TCOL" (sx:u d) 0.0
             (list (cons "NAME1" (nth 0 nm)) (cons "NAME2" (nth 1 nm)) (cons "NAME3" (nth 2 nm))
-                  (cons "CUR" cur) (cons "POW" (sx:num (sx:c d sx:cPow)))
+                  (cons "CUR" cur) (cons "POW" (sx:power (sx:c d sx:cPow)))
                   (cons "PH" (sx:s (sx:c d sx:cPh))) (cons "LINE" ln)
                   (cons "CAB1" (vl-string-translate "." "," (if k (substr cab 1 k) cab)))
                   (cons "CAB2" (vl-string-translate "." "," (if k (substr cab (+ k 2)) ""))))
@@ -1648,8 +1679,11 @@
       (sx:line (+ us 3) vL (- ue 1) vL sx:L) (sx:line (+ us 3) vN (- ue 1) vN sx:LN)
       (sx:text (+ us 4) (+ vL 1) 2.5 name sx:T) (sx:text (+ us 4) (+ vN 1) 2.5 "N" sx:T))))
 
-(defun sx:draw-sheets (draw panel / sheets s us ue onsheet b2 segs k input left busus fd g xr notch q bus2us sp nd)
+(defun sx:draw-sheets (draw panel / item sheets s us ue onsheet b2 segs k input left busus fd g xr notch q bus2us sp nd)
   (setq sheets '())
+  (foreach item sxpr:details
+    (if (not (member (sx:sheet (1- (car item))) sheets))
+      (setq sheets (cons (sx:sheet (1- (car item))) sheets))))
   (foreach d draw
     (if (and (or (sx:content-p d) (sx:dsup-p d)) (not (member (sx:sheet (sx:i d)) sheets)))
       (setq sheets (cons (sx:sheet (sx:i d)) sheets))))
@@ -1668,7 +1702,7 @@
               busus (- (nth 3 (if q (sx:feed-geo q draw) g)) 5.0)
               q (car (vl-remove-if-not '(lambda (d) (and (sx:feed-p d) (sx:is1 d sx:cBus2))) onsheet))
               bus2us (if q (- (nth 3 (sx:feed-geo q draw)) 5.0)))
-        (sx:bus busus ue sx:vBusL sx:vBusN "L1,L2,L3")
+        (sxpr:mainbus s busus ue)
         (sx:text-fit (+ xr 1.0) (+ sx:vTop 1.5) 2.5 panel sx:T (- ue xr 3.0))
         (sx:line xr sx:vTop (- ue 2) sx:vTop sx:B)
         (sx:line xr sx:vTop xr notch sx:B)
@@ -1679,13 +1713,15 @@
         (setq input (sx:sheet-input draw s)
               left (if input (- (sx:u input) sx:inLeft) (+ us 2.0))
               busus (if input (+ left sx:inBus -5.0) us) bus2us nil)
-        (sx:bus busus ue sx:vBusL sx:vBusN "L1,L2,L3")
+        (sxpr:mainbus s busus ue)
         (sx:text-fit left (+ sx:vTop 1.5) 2.5 panel sx:T (- ue left 2.0))
         (sx:line left sx:vTop (- ue 2) sx:vTop sx:B)
         (sx:line left sx:vBottom (- ue 2) sx:vBottom sx:B)   ; граница щита снизу
         (if input (sx:line left sx:vTop left sx:vBottom sx:B))))
-    (setq b2 (mapcar '(lambda (d) (list (sx:s (sx:c d sx:cBusName)) (sx:u d)))
-                     (vl-remove-if-not '(lambda (d) (and (sx:has d sx:cQFown) (sx:is1 d sx:cBus2) (not (sx:node-of d)))) onsheet)))
+    ;; На листе с ИБП вторую шину ведём от переключателя. Не дублируем её от левого края.
+    (setq b2 (if (not (sxpr:ups-on s))
+               (mapcar '(lambda (d) (list (sx:s (sx:c d sx:cBusName)) (sx:u d)))
+                       (vl-remove-if-not '(lambda (d) (and (sx:has d sx:cQFown) (sx:is1 d sx:cBus2) (not (sx:node-of d)))) onsheet))))
     ;; узел КМ на листе: его шина начинается от силового контакта (третий элемент T)
     (foreach d onsheet
       (if (and (sx:kma-p d) (sx:has d sx:cQFown)) (setq b2 (cons (list (sx:kma-name d) (sx:kma-x d) T) b2))))
@@ -1709,7 +1745,8 @@
       (setq k (1+ k)))
     (sx:node-buses onsheet draw us ue)
     ;; шина PE — одна на уровне sx:vPE: для клемм и для линий ДСУП
-    (if (vl-some '(lambda (d) (or (sx:is1 d sx:cXT) (sx:dsup-p d))) onsheet)
+    (if (or (sxpr:ups-on s)
+            (vl-some '(lambda (d) (or (and (sx:is1 d sx:cXT) (not (sx:heat-shared d))) (sx:dsup-p d))) onsheet))
       (sx:line (if input (+ left 7.0) (+ us 3)) sx:vPE (- ue 1) sx:vPE sx:PE))))
     (strcat "sheet " (itoa (1+ s)))))))
 
@@ -2212,6 +2249,7 @@
         ;; БП/трансформатор сбоку, если соседний справа столбец (на том же листе) без автомата
         (setq lowv (and devs (not (vl-some '(lambda (dv) (not (member (car dv) '("T" "PS" "PK")))) devs))))
         (setq side (and lowv (not (sx:aux-for q))
+                        (not (sxpr:at (1+ (sx:i q))))
                         (= (sx:sheet (1+ (sx:i q))) (sx:sheet (sx:i q)))
                         (not (vl-some '(lambda (d) (and (= (sx:i d) (1+ (sx:i q))) (sx:has d sx:cQFown))) draw))))
         (setq members (vl-remove-if-not '(lambda (d) (= (sx:s (sx:c d sx:cGrp)) gid)) draw))
@@ -2331,10 +2369,75 @@
              (setq mod (sx:s (sx:c d sx:cMod))) (assoc mod known))
       (setq sx:heat-mods (cons (list mod (cdr (assoc mod known)) (sx:i d) (sx:s (sx:c d sx:cGrp))) sx:heat-mods))))
   (setq sx:heat-mods (reverse sx:heat-mods))
+  (sx:heat-cable-index draw)
   (foreach d sx:heat-mods
     (if (and (/= (nth 3 d) "") (/= (nth 3 d) (nth 3 (assoc (car d) sx:heat-mods))))
       (sx:node-problem (strcat "HeatingBOX " (car d) (sx:ru '(32 8212 32 1091 1082 1072 1079 1072 1085 1086 32 1085 1077 1089 1082 1086 1083 1100 1082 1086 32 1072 1074 1090 1086 1084 1072 1090 1086 1074 32 1076 1083 1103 32 1086 1076 1085 1086 1075 1086 32 1074 1093 1086 1076 1072 46)))))))
 (defun sx:heat (d) (assoc (sx:s (sx:c d sx:cMod)) sx:heat-mods))
+
+;;; «140 Завидово», лист 5.16. Четвёрки определяются номерами каналов, а не количеством нагрузок.
+;;; Резерв занимает канал. На его месте нет отвода. Продолжение на другом листе не начинает новый кабель.
+(setq sx:hb-fan 80.4 sx:heat-cables nil)
+(defun sx:heat-mode (d / n)
+  (setq n (vl-catch-all-apply 'sxpr:heat-mode (list d)))
+  (if (and (numberp n) (>= n 1)) (fix n) 4))
+(defun sx:heat-key (d / ch n)
+  (if (and (> (setq ch (fix (sx:n (sx:c d sx:cCh)))) 0)
+           (/= (sx:s (sx:c d sx:cChT)) "="))
+    (progn
+      (setq n (sx:heat-mode d))
+      (list (sx:s (sx:c d sx:cMod)) n (/ (1- ch) n)))))
+(defun sx:heat-live (d / typ)
+  (setq typ (sx:s (sx:c d sx:cChT)))
+  (and (sx:is1 d sx:cXT) (/= typ "R") (or (sx:is1 d sx:cHasLine) (member typ '("+" "K")))))
+(defun sx:heat-store (ds key / h endx label d)
+  (if ds
+    (progn
+      (setq ds (reverse ds) h (car ds) endx (sx:u (last ds)))
+      (if (> (cadr key) 1) (setq label (vl-catch-all-apply 'sxpr:heat-label (list h))))
+      (if (or (/= (type label) 'STR) (= label "")) (setq label (sx:s (sx:c h sx:cCab))))
+      (foreach d ds
+        ;; (место, место головы, правый край по оси последней линии, подпись, каналов в кабеле)
+        (setq sx:heat-cables (cons (list (sx:i d) (sx:i h) endx label (cadr key)) sx:heat-cables))))))
+(defun sx:heat-cable-index (draw / prev key lastkey ds d)
+  (setq sx:heat-cables nil)
+  (foreach d draw
+    ;; Явная линия без клеммы проходит отдельно. Резерв без нагрузки оставляет номер за собой.
+    (setq key (if (and (sx:heat d) (or (sx:is1 d sx:cXT) (not (sx:is1 d sx:cHasLine))))
+                (sx:heat-key d)))
+    (if (or (not (equal key lastkey)) (and prev (/= (sx:i d) (1+ prev))))
+      (progn (sx:heat-store ds lastkey) (setq ds nil)))
+    (if (and key (sx:heat-live d)) (setq ds (cons d ds)))
+    (setq prev (sx:i d) lastkey key))
+  (sx:heat-store ds lastkey))
+(defun sx:heat-shared (d / cable)
+  (and (setq cable (assoc (sx:i d) sx:heat-cables)) (> (nth 4 cable) 1)))
+(defun sx:heat-trunk (d / cable)
+  (and (setq cable (assoc (sx:i d) sx:heat-cables))
+       (= (sx:i d) (cadr cable)) (> (nth 2 cable) (sx:u d))))
+(defun sx:row-cable (d / cable)
+  (cond ((setq cable (assoc (sx:i d) sx:heat-cables))
+         (if (= (sx:i d) (cadr cable)) (nth 3 cable) ""))
+        ((or (sx:box-k-p d) (and (sx:heat d) (= (sx:s (sx:c d sx:cChT)) "R"))) "")
+        (T (sx:s (sx:c d sx:cCab)))))
+;;; Сверху каналы сходятся после своих XT, снизу от магистрали расходятся к своим УГО.
+;;; Головная линия вертикальна. У ведомых фаски по 2 мм. На границах листов sx:hline ставит стрелки.
+(defun sx:heat-wire (d cable xtbot / u lastx sx:xtb)
+  (setq u (sx:u d) lastx (nth 2 cable) sx:xtb xtbot)
+  (if (= (sx:i d) (cadr cable))
+    (if (> lastx u)
+      (progn
+        (sx:line u (- sx:vJoin 2.0) (+ u 2.0) sx:vJoin sx:L)
+        (sx:hline (+ u 2.0) (- lastx 2.0) sx:vJoin sx:L)
+        (sx:line u (+ sx:hb-fan 2.0) (+ u 2.0) sx:hb-fan sx:L)
+        (sx:hline (+ u 2.0) (- lastx 2.0) sx:hb-fan sx:L)))
+    (progn
+      (sx:line u sx:xtb u (+ sx:vJoin 2.0) sx:L)
+      (sx:line u (+ sx:vJoin 2.0) (- u 2.0) sx:vJoin sx:L)
+      (setq sx:xtb (- sx:hb-fan 2.0))
+      (sx:line (- u 2.0) sx:hb-fan u sx:xtb sx:L)))
+  (sx:draw-ugo d u))
+
 (defun sx:channel-feed (d / hit)
   (or (not (setq hit (sx:heat d))) (= (nth 2 hit) (sx:i d))))
 (defun sx:heat-run (ds xl xr / firstrow lastrow start endx bus mid hasin more item)
@@ -2441,7 +2544,7 @@
     (foreach d (vl-sort (vl-remove-if-not '(lambda (o) (> (sx:i o) (sx:i h))) draw)
                         '(lambda (a b) (< (sx:i a) (sx:i b))))
       (if (and (not stop) (sx:content-p d))
-        (if (and (sx:box-k-p d) (sx:is1 d sx:cXT))
+        (if (and (sx:box-k-p d) (sx:is1 d sx:cXT) (not (sx:heat d)))
           (setq res (cons d res))
           (setq stop T)))))
   (reverse res))
@@ -2779,7 +2882,7 @@
   (sx:green ob)
   ob)
 
-(defun sx:draw-rows (draw / prev u bf xt two blkn ob xseen mem)
+(defun sx:draw-rows (draw / prev u bf xt two blkn ob xseen mem hbc)
   (setq prev nil xseen nil sx:dsLast nil sx:ugoDv 0.0)
   (foreach d draw
    (if (not (sx:wantP (sx:i d)))
@@ -2822,8 +2925,9 @@
         ;; двухуровневая клемма (XT без земли) - только когда на клемму приходят два проводника:
         ;; параллельная линия «=» или повтор номера XT; обычная клемма - XT с кружком PE
         (setq xt (sx:s (sx:c d sx:cXTtxt))
-              mem (sx:box-members d draw)
-              two (or (and (= bf "=") prev) (and (/= xt "") (member (strcase xt) xseen))
+              hbc (assoc (sx:i d) sx:heat-cables)
+              mem (if (not (sx:heat d)) (sx:box-members d draw))
+              two (or (sx:heat-shared d) (and (= bf "=") prev) (and (/= xt "") (member (strcase xt) xseen))
                       (sx:is1 d sx:cLow)    ; слаботочная линия — клемма без PE
                       (sx:box-k-p d) mem)   ; v3.28: узел с коробкой — клеммы без PE, как в образце
               blkn (if two (sx:blk sx:bXT2 "SX_XT2") (sx:blk sx:bXT "SX_XT")))
@@ -2845,9 +2949,11 @@
             (sx:line (+ u 0.7) (- sx:vXTPE 0.7) (+ u 2.5) (- sx:vXTPE 2.5) sx:PE)
             (sx:line (+ u 2.5) (- sx:vXTPE 2.5) (+ u 2.5) sx:vPE sx:PE)
             (sx:dot (+ u 2.5) sx:vPE sx:PE)))
-        (if (and (sx:c d sx:cCh) (sx:is1 d sx:cHasLine) (not (sx:is1 d sx:cJoin)))
+        (if (and (sx:c d sx:cCh) (sx:is1 d sx:cHasLine) (not (sx:is1 d sx:cJoin)) (not (sx:heat-shared d)))
           (sx:ticks u sx:vTickLine (sx:nph d) sx:L))
         (cond
+          (hbc (sx:heat-wire d hbc sx:xtb))
+          ((and (sx:heat d) (= bf "R")) nil)
           ((and (sx:is1 d sx:cJoin) prev)
            (sx:hline (sx:u prev) u sx:vJoin sx:L)
            (sx:line u sx:xtb u sx:vJoin sx:L))
@@ -3028,7 +3134,7 @@
   (setq probs '())
   (cond ((or (null panel) (null recs))
          (setq probs (cons (strcat (sx:ru '(1097 1080 1090 32 1085 1077 32 1085 1072 1081 1076 1077 1085 32 1074 32 1076 1072 1085 1085 1099 1093 58 32)) (sx:s panel)) probs)))
-        ((null draw)
+        ((and (null draw) (not sxpr:details))
          (setq probs (cons (sx:ru '(1085 1077 1090 32 1089 1090 1088 1086 1082 32 1082 32 1088 1080 1089 1086 1074 1072 1085 1080 1102 32 40 100 114 97 119 61 49 41)) probs))))
   (if draw
     (progn
@@ -3110,10 +3216,376 @@
     (sx:signature (mapcar '(lambda (col) (sx:c d col)) '(17 18 19 20 21 22 38 63 64 77 78 88 89)))
     (sx:signature (cons (sx:aux-for d) (mapcar '(lambda (col) (sx:c d col)) '(4 7 8 9 10 11 33 36 44 56 57 58 60 61 62 83 85 86))))
     (sx:signature (mapcar '(lambda (col) (sx:c d col)) '(15 16 34 35 40 51 59)))
-    (sx:signature (mapcar 'sx:node-find (sx:node-chain (sx:node-of d))))))
+    (sx:signature (list (sxpr:at (sx:i d)) (assoc (sx:clean (sx:c d sx:cMod)) sxpr:modules)
+                        (mapcar 'sx:node-find (sx:node-chain (sx:node-of d)))))))
+;;; CL:CR читаются из тех же строк «Однолинейки». Сначала проверяем физический
+;;; порядок Excel, до сортировки по B. На выходе — параметры для sxpr:bind.
+(defun sxpr:problem (key msg)
+  (sx:node-problem (strcat (sx:ru '(1054 1076 1085 1086 1083 1080 1085 1077 1081 1082 1072)) " " key " - " msg)))
+(defun sxpr:code (name / v)
+  (setq v (strcase (sx:clean name)))
+  (cond ((member v (list "SPD" (sx:ru '(1059 1047 1048 1055)))) "SPD")
+        ((member v (list "KV" (strcase (sx:ru '(1042 1074 1086 1076 32 75 86))))) "KV")
+        ((member v (list "UPS" (sx:ru '(1048 1041 1055)))) "UPS")
+        ((member v '("HEATINGBOX" "HB")) "HB")))
+(defun sxpr:field (rows off col / row)
+  (if (and rows (setq row (nth off rows))) (sx:clean (nth (1- col) row)) ""))
+(defun sxpr:params (rows code / a b)
+  (setq a (sxpr:field rows 0 sx:cTag) b (sxpr:field rows 1 sx:cTag))
+  (cond
+    ((= code "SPD")
+     (list a (sxpr:field rows 0 sx:cRating) b (sxpr:field rows 1 sx:cRating)))
+    ((= code "KV")
+     (list b (sxpr:field rows 1 sx:cRating) (sxpr:field rows 1 sx:cLabel)
+           a (sxpr:field rows 0 sx:cRating)))
+    ((= code "UPS")
+     (list a (sxpr:field rows 0 sx:cRating) (sxpr:field rows 5 sx:cTag) (sxpr:field rows 5 sx:cRating)
+           (sxpr:field rows 2 sx:cTag) (sxpr:field rows 3 sx:cTag) b (sxpr:field rows 4 sx:cTag)
+           (sxpr:value (nth 1 rows) (1- sx:cLabel) (sx:ru '(1053 1072 32 1048 1041 1055)))
+           (sxpr:value (nth 4 rows) (1- sx:cLabel) (sx:ru '(1054 1090 32 1048 1041 1055)))))))
+;;; У HeatingBOX занятые аппаратом строки сохраняются. Вторую подпись нельзя забирать
+;;; у соседнего модуля, даже если его номер места идёт следом.
+(defun sxpr:hb-params (rows r / mode label2 mid second)
+  (setq mode (sxpr:field rows 0 sx:cQty) mid (sxpr:field rows 0 sx:cMod)
+        second (cadr rows))
+  (if (and second (/= mid "") (= (caar rows) (car second))
+           (= mid (sxpr:field rows 1 sx:cMod)))
+    (if (and (numberp (cadr second)) (= (cadr second) (1+ (cadar rows))))
+      (setq label2 (sxpr:field rows 1 sx:cLabel))
+      (sxpr:problem (strcat "B" (itoa (1+ r))) (sx:ru '(1053 1072 1088 1091 1096 1077 1085 1072 32 1085 1091 1084 1077 1088 1072 1094 1080 1103 32 1084 1077 1089 1090 32 72 101 97 116 105 110 103 66 79 88 46)))))
+  (list (if (= mode "") 4 mode) (sxpr:field rows 0 sx:cLabel) (sx:s label2)))
+(defun sxpr:direct (rows r panel code / pos off row key bad required qty)
+  (setq pos (cadar rows) off 0)
+  (cond
+    ((not code)
+     (sxpr:problem (strcat "CL" (itoa r)) (sx:ru '(1053 1077 1080 1079 1074 1077 1089 1090 1085 1099 1081 32 1090 1080 1087 32 1091 1079 1083 1072 46))) nil)
+    ((or (not (numberp pos)) (< pos 1) (> pos 1000000) (/= pos (fix pos)))
+     (sxpr:problem (strcat "B" (itoa r)) (sx:ru '(1059 1082 1072 1078 1080 1090 1077 32 1094 1077 1083 1086 1077 32 1087 1086 1083 1086 1078 1080 1090 1077 1083 1100 1085 1086 1077 32 1084 1077 1089 1090 1086 46))) nil)
+    ((= code "HB") (append (list panel code pos) (sxpr:hb-params rows r)))
+    (T
+     (repeat (sxpr:width code)
+       (setq row (nth off rows) key (itoa (+ r off))
+             required (not (or (and (= code "SPD") (= off 2)) (and (= code "UPS") (= off 3)))))
+       (cond
+         ((or (not row) (/= panel (sx:s (car row))) (not (numberp (cadr row))) (/= (cadr row) (+ pos off)))
+          (sxpr:problem (strcat "A" key ":B" key) (sx:ru '(1053 1091 1078 1085 1099 32 1089 1086 1089 1077 1076 1085 1080 1077 32 1089 1090 1088 1086 1082 1080 32 1086 1076 1085 1086 1075 1086 32 1097 1080 1090 1072 32 1089 32 1087 1086 1089 1083 1077 1076 1086 1074 1072 1090 1077 1083 1100 1085 1099 1084 1080 32 1084 1077 1089 1090 1072 1084 1080 46)))
+          (setq bad T))
+         ((and (> off 0) (/= (sxpr:field rows off sx:cNode) ""))
+          (sxpr:problem (strcat "CL" key) (sx:ru '(1059 1082 1072 1078 1080 1090 1077 32 1091 1079 1077 1083 32 1090 1086 1083 1100 1082 1086 32 1074 32 1087 1077 1088 1074 1086 1081 32 1089 1090 1088 1086 1082 1077 46)))
+          (setq bad T))
+         ((and required (= (sxpr:field rows off sx:cTag) ""))
+          (sxpr:problem (strcat "CN" key) (sx:ru '(1047 1072 1087 1086 1083 1085 1080 1090 1077 32 1086 1073 1086 1079 1085 1072 1095 1077 1085 1080 1077 32 1072 1087 1087 1072 1088 1072 1090 1072 46)))
+          (setq bad T))
+         ((and (= code "SPD") (< off 2) (/= (setq qty (sxpr:field rows off sx:cQty)) "")
+               (or (<= (sx:n qty) 0) (/= (sx:n qty) (fix (sx:n qty)))))
+          (sxpr:problem (strcat "CQ" key) (sx:ru '(1059 1082 1072 1078 1080 1090 1077 32 1094 1077 1083 1086 1077 32 1087 1086 1083 1086 1078 1080 1090 1077 1083 1100 1085 1086 1077 32 1082 1086 1083 1080 1095 1077 1089 1090 1074 1086 32 1080 1083 1080 32 1086 1089 1090 1072 1074 1100 1090 1077 32 1087 1091 1089 1090 1099 1084 32 1076 1083 1103 32 1090 1088 1105 1093 32 1072 1087 1087 1072 1088 1072 1090 1086 1074 46)))
+          (setq bad T)))
+       (setq off (1+ off)))
+     (if (not bad) (append (list panel code pos) (sxpr:params rows code))))))
+(defun sxpr:read (panel data / rows r name item result)
+  (setq rows data r sx:rowBase)
+  (while rows
+    (if (and (= panel (sx:s (caar rows))) (/= (setq name (sxpr:field rows 0 sx:cNode)) "")
+             (setq item (sxpr:direct rows r panel (sxpr:code name))))
+      (setq result (cons item result)))
+    (setq rows (cdr rows) r (1+ r)))
+  (reverse result))
+(defun sxpr:width (code) (cond ((= code "KV") 2) ((= code "UPS") 6) ((= code "SPD") 3) (T 0)))
+(defun sxpr:at (i)
+  (vl-some '(lambda (a) (if (<= 0 (- (1+ i) (car a)) (1- (sxpr:width (cadr a)))) a)) sxpr:details))
+(defun sxpr:on-sheet (s)
+  (vl-remove-if-not '(lambda (a) (= s (sx:sheet (1- (car a))))) sxpr:details))
+(defun sxpr:busy (d)
+  (and d (or (vl-some '(lambda (col) (sx:has d col)) '(4 6 9 10 11 14 15 16 18 36))
+             (not (member (sx:clean (sx:c d 5)) '("" "-")))
+             (not (member (sx:clean (sx:c d 12)) '("" "-")))
+             (sx:is1 d sx:cXT) (sx:is1 d sx:cHasLine) (sx:kma-p d))))
+;;; Валидируем только реальные строки. Не достраиваем отсутствующие места по соседним номерам.
+(defun sxpr:check-slots (recs / item first i used d key prev)
+  ;; Явно отмеченный HeatingBOX не должен собираться из разрозненных строк Excel.
+  (foreach item sxpr:modules
+    (setq prev nil)
+    (foreach d recs
+      (if (= (car item) (sx:clean (sx:c d sx:cMod)))
+        (progn
+          (if (and prev (or (/= (sx:i d) (1+ (sx:i prev))) (/= (sx:xr d) (1+ (sx:xr prev)))))
+            (sxpr:problem (strcat "B" (itoa (sx:xr d))) (sx:ru '(1053 1091 1078 1085 1099 32 1089 1086 1089 1077 1076 1085 1080 1077 32 1089 1090 1088 1086 1082 1080 32 1086 1076 1085 1086 1075 1086 32 1084 1086 1076 1091 1083 1103 32 72 101 97 116 105 110 103 66 79 88 46))))
+          (setq prev d)))))
+  (foreach item sxpr:details
+    (setq i (1- (car item)) first (assoc i recs))
+    (repeat (sxpr:width (cadr item))
+      (setq d (assoc i recs) key (strcat (cadr item) "/" (itoa (1+ i))))
+      (cond
+        ((or (not d) (not first) (not (numberp (sx:xr d))) (not (numberp (sx:xr first)))
+             (< (sx:xr first) sx:rowBase) (/= (sx:xr d) (+ (sx:xr first) (- i (sx:i first))))
+             (/= (sx:c d sx:cPanel) (sx:c first sx:cPanel)) (/= (sx:c d sx:cPos) (1+ i)))
+         (sxpr:problem key (sx:ru '(1053 1077 1090 32 1087 1086 1089 1083 1077 1076 1086 1074 1072 1090 1077 1083 1100 1085 1086 1081 32 1089 1090 1088 1086 1082 1080 32 1097 1080 1090 1072 32 1076 1083 1103 32 1101 1090 1086 1075 1086 32 1084 1077 1089 1090 1072 46))))
+        ((or (member i used) (sxpr:busy d)
+             (vl-some '(lambda (p) (and (= i (sx:i p)) (/= (sx:xr d) (sx:xr p))
+                                        (= (sx:c d sx:cPanel) (sx:c p sx:cPanel)))) recs))
+         (sxpr:problem (strcat "B" (itoa (sx:xr d))) (strcat (sx:ru '(1047 1072 1085 1103 1090 1086 32 1084 1077 1089 1090 1086 32)) (itoa (1+ i))))))
+      (setq used (cons i used) i (1+ i)))))
+(defun sxpr:check (draw / item code vals key i j s ds ups kv d idx ref name spans pair)
+  (if sxpr:details
+    (progn
+      (foreach d draw
+        (if (or (sx:content-p d) (sx:has d sx:cLine))
+          (progn
+            (foreach pair '(33 34)
+              (if (sx:has d pair)
+                (setq spans (sx:span-add (strcat (itoa pair) "/" (sx:clean (sx:c d pair))) (sx:i d) spans))))
+            (foreach ref (sx:node-chain (sx:node-of d))
+              (setq spans (sx:span-add (strcat "N/" ref) (sx:i d) spans))))))
+      (foreach item sxpr:details
+        (setq code (cadr item) vals (nth 2 item) i (1- (car item)) j (+ i -1 (sxpr:width code))
+              s (sx:sheet i) key (strcat code "/" (itoa (car item)))
+              ds (vl-remove-if-not '(lambda (a) (= s (sx:sheet (sx:i a)))) draw))
+        (if (/= s (sx:sheet j)) (sxpr:problem key (sx:ru '(1059 1079 1077 1083 32 1087 1077 1088 1077 1089 1077 1082 1072 1077 1090 32 1075 1088 1072 1085 1080 1094 1091 32 1083 1080 1089 1090 1072 46 32 1042 1099 1073 1077 1088 1080 1090 1077 32 1076 1088 1091 1075 1080 1077 32 1089 1074 1086 1073 1086 1076 1085 1099 1077 32 1084 1077 1089 1090 1072 46))))
+        (if (vl-some '(lambda (span) (and (< (cadr span) i) (> (caddr span) j))) spans)
+          (sxpr:problem key (sx:ru '(1052 1077 1089 1090 1072 32 1074 1085 1091 1090 1088 1080 32 1079 1072 1085 1103 1090 1086 1081 32 1075 1088 1091 1087 1087 1099 44 32 1084 1086 1076 1091 1083 1103 32 1080 1083 1080 32 1082 1072 1089 1082 1072 1076 1072 46))))
+        (if (vl-some '(lambda (p) (or (and (sx:kma-p p) (<= 1 (- i (sx:i p)) 2))
+                                      (and (sx:input-p p) (< i (+ 2 (sx:i p)))))) ds)
+          (sxpr:problem key (sx:ru '(1047 1076 1077 1089 1100 32 1088 1072 1089 1087 1086 1083 1086 1078 1077 1085 32 1074 1074 1086 1076 32 1080 1083 1080 32 1082 1086 1085 1090 1072 1082 1090 1086 1088 46 32 1055 1088 1086 1074 1077 1088 1100 1090 1077 32 1089 1074 1086 1073 1086 1076 1085 1099 1077 32 1084 1077 1089 1090 1072 46))))
+        (cond
+          ((= code "KV")
+           (if (= (nth 3 vals) "") (sxpr:problem key (sx:ru '(1059 1082 1072 1078 1080 1090 1077 32 1086 1073 1086 1079 1085 1072 1095 1077 1085 1080 1077 32 1074 1074 1086 1076 1085 1086 1075 1086 32 1072 1074 1090 1086 1084 1072 1090 1072 32 1074 32 67 78 46))))
+           (if (or (member s kv) (member s ups)
+                   (vl-some '(lambda (p) (and (< (sx:i p) i) (sx:content-p p) (not (sx:input-p p)))) ds))
+             (sxpr:problem key (sx:ru '(1056 1072 1079 1084 1077 1089 1090 1080 1090 1077 32 1074 1074 1086 1076 1085 1086 1077 32 1088 1077 1083 1077 32 1087 1077 1088 1077 1076 32 1086 1090 1093 1086 1076 1103 1097 1080 1084 1080 32 1072 1087 1087 1072 1088 1072 1090 1072 1084 1080 32 1080 32 1048 1041 1055 46))))
+           (setq kv (cons s kv)))
+          ((= code "UPS")
+           (setq name (strcase (nth 5 vals)))
+           (if (= name "") (setq name (sx:ru '(1048 1041 1055))))
+           (if (or (member s ups)
+                   (vl-some '(lambda (p) (or (sx:kma-p p) (sx:node-of p)
+                    (and (sx:is1 p sx:cBus2) (sx:has p sx:cQFown)
+                         (or (< (sx:i p) j) (/= (strcase (sx:clean (sx:c p 4))) name))))) ds))
+             (sxpr:problem key (sx:ru '(1050 1086 1085 1092 1083 1080 1082 1090 32 1074 1090 1086 1088 1086 1081 32 1096 1080 1085 1099 46 32 1055 1088 1086 1074 1077 1088 1100 1090 1077 32 1080 1084 1103 32 1080 32 1088 1072 1089 1087 1086 1083 1086 1078 1077 1085 1080 1077 32 1083 1080 1085 1080 1081 32 1048 1041 1055 46))))
+           (setq ups (cons s ups))))))))
+;;; Подписи попадают в те же ячейки SX_TCOL, что и у обычных линий.
+(defun sxpr:caption (i / item vals off code)
+  (if (setq item (sxpr:at i))
+    (progn
+      (setq vals (nth 2 item) off (- (1+ i) (car item)) code (cadr item))
+      (cond
+        ((= code "KV") (if (zerop off) (list (nth 3 vals) (sx:ru '(1042 1074 1086 1076 1085 1086 1081 32 1072 1074 1090 1086 1084 1072 1090))) (list (car vals) (sx:ru '(1056 1077 1083 1077 32 1085 1072 1087 1088 1103 1078 1077 1085 1080 1103)))))
+        ((= code "UPS") (cond ((zerop off) (list (nth 8 vals) (sx:ru '(1055 1080 1090 1072 1085 1080 1077 32 1048 1041 1055))))
+                              ((= off 4) (list (nth 9 vals) (sx:ru '(1042 1086 1079 1074 1088 1072 1090 32 1086 1090 32 1048 1041 1055))))
+                              ((= off 2) (list (nth 4 vals) (sx:ru '(1041 1072 1081 1087 1072 1089))))))
+        ((and (= code "SPD") (= off 1)) (list (nth 2 vals) (sx:ru '(1059 1047 1048 1055))))))))
+(defun sxpr:bind (rows recs / row key code pos d mid model used mode)
+  (setq sxpr:details nil sxpr:modules nil)
+  (foreach row rows
+    (setq code (strcase (sx:clean (nth 1 row))) pos (sx:n (nth 2 row))
+          key (strcat code "/" (sx:s pos)))
+    (cond
+      ((or (< pos 1) (> pos 1000000) (/= pos (fix pos)) (member key used))
+        (sxpr:problem key (sx:ru '(1055 1088 1086 1074 1077 1088 1100 1090 1077 32 1084 1077 1089 1090 1086 32 1080 1083 1080 32 1087 1086 1074 1090 1086 1088 32 1079 1072 1087 1080 1089 1080 46))))
+      ((member code '("KV" "UPS" "SPD"))
+       (setq sxpr:details (cons (list (fix pos) code (mapcar 'sx:clean (sx:head (cdddr row) 10))) sxpr:details)))
+      ((= code "HB")
+       (setq d (assoc (1- (fix pos)) recs) mid (if d (sx:clean (sx:c d sx:cMod)))
+             model (if d (sx:clean (sx:c d sx:cModel))) mode (sx:n (nth 3 row)))
+       (cond
+         ((or (not d) (= mid "") (not (sx:is1 d sx:cDraw))
+              (not (or (sx:heat-model model) (sx:heat-model (sx:c d 12))))
+              (vl-some '(lambda (p) (and (< (sx:i p) (sx:i d)) (= mid (sx:clean (sx:c p sx:cMod))))) recs))
+          (sxpr:problem key (sx:ru '(1058 1088 1077 1073 1091 1077 1090 1089 1103 32 1087 1077 1088 1074 1086 1077 32 1084 1077 1089 1090 1086 32 1084 1086 1076 1091 1083 1103 32 72 101 97 116 105 110 103 66 79 88 46))))
+         ((not (or (= mode 1) (= mode 4) (null (nth 3 row)))) (sxpr:problem key (sx:ru '(1044 1086 1087 1091 1089 1090 1080 1084 1086 32 52 32 1080 1083 1080 32 49 32 1082 1072 1085 1072 1083 32 1085 1072 32 1082 1072 1073 1077 1083 1100 46))))
+         (t (setq sxpr:modules (cons (list mid (if (= mode 1) 1 4) (sx:clean (nth 4 row)) (sx:clean (nth 5 row))) sxpr:modules)))))
+      (t (sxpr:problem key (sx:ru '(1053 1077 1080 1079 1074 1077 1089 1090 1085 1099 1081 32 1090 1080 1087 32 1091 1079 1083 1072 46)))))
+    (setq used (cons key used)))
+  (if sxpr:details
+    (setq sxpr:details
+      (vl-sort sxpr:details
+        '(lambda (a b) (if (= (car a) (car b)) (< (cadr a) (cadr b)) (< (car a) (car b))))))))
+(defun sxpr:heat-mode (d / row)
+  (if (setq row (assoc (sx:clean (sx:c d sx:cMod)) sxpr:modules)) (cadr row) 4))
+(defun sxpr:heat-label (d / row txt)
+  (if (and (setq row (assoc (sx:clean (sx:c d sx:cMod)) sxpr:modules)) (= 4 (cadr row))
+           (/= (setq txt (nth (if (> (sx:n (sx:c d sx:cCh)) 4) 3 2) row)) "")) txt))
+(defun sxpr:warn-cables (draw / seen d key)
+  (foreach d draw
+    (if (and (sx:heat d) (= (sxpr:heat-mode d) 4) (not (sxpr:heat-label d))
+             (not (member (setq key (sx:s (sx:c d sx:cMod))) seen)))
+      (progn
+        (sx:announce (strcat "HeatingBOX " key (sx:ru '(46 32 1054 1073 1097 1080 1081 32 1082 1072 1073 1077 1083 1100 32 1087 1086 32 52 32 1082 1072 1085 1072 1083 1072 46 32 1055 1088 1086 1074 1077 1088 1100 1090 1077 32 81 32 1080 1083 1080 32 1079 1072 1076 1072 1081 1090 1077 32 1087 1086 1076 1087 1080 1089 1080 32 1074 32 67 82 32 1085 1072 32 1087 1077 1088 1074 1099 1093 32 1076 1074 1091 1093 32 1089 1090 1088 1086 1082 1072 1093 32 1084 1086 1076 1091 1083 1103 46))))
+        (setq seen (cons key seen))))))
+;;; Встроенные узлы занимают заранее проверенные места. Координата x — ось первого столбца.
+;;; Каждый узел и его шины относятся к S|лист. Ручная вставка SXDETAIL независима.
+(defun sxpr:axis (item) (* (+ 0.5 (sx:slot (1- (car item)))) *sx-step*))
+(defun sxpr:ups-on (s) (vl-some '(lambda (p) (= (cadr p) "UPS")) (sxpr:on-sheet s)))
+(defun sxpr:value (vals n fallback / v)
+  (if (= (setq v (sx:clean (nth n vals))) "") fallback v))
+
+;;; Подпись по центру (1) или правому краю (2). Длинная маркировка остаётся в своих местах.
+(defun sxpr:label (x y h str width align / pt data box len)
+  (if (/= (setq str (sx:clean str)) "")
+    (progn
+      (setq pt (sx:pt x y)
+            data (list '(0 . "TEXT") (cons 8 sx:T) (cons 10 pt) (cons 40 h)
+                       (cons 1 (sx:gost str)) (cons 7 sx:style) (cons 50 sx:ang))
+            box (textbox data) len (if box (- (caadr box) (caar box)) (* h 0.8 (strlen str))))
+      (if (> len width) (setq data (append data (list (cons 41 (/ width len))))))
+      (entmake (append data (list (cons 72 align) (cons 11 pt) '(73 . 2)))))))
+
+;;; Участок шин между вводом и реле или от выхода реле. На коротком участке нет стрелки
+;;; за границей разрыва. Подпись укладывается между засечками даже на первом месте.
+(defun sxpr:rail (a b vl vn name more / y lay)
+  (if (> b a)
+    (progn
+      (foreach y (list vl vn)
+        (setq lay (if (= y vl) sx:L sx:LN))
+        (sx:line a y b y lay)
+        (sx:line a (- y 1.5) a (+ y 1.5) sx:L)
+        (if more (sx:arr b y 1 sx:L) (sx:line b (- y 1.5) b (+ y 1.5) sx:L))
+        (if (and (= y vl) (< (- b a) 12.0))
+          (sx:text-fit (- b 13.0) (+ y 1.9) 2.5 name sx:T 12.0)
+          (sx:text-fit (+ a 1.0) (+ y 1.1) 2.5 (if (= y vl) name "N") sx:T (- b a 2.5)))))))
+
+(defun sxpr:mainbus (s us ue / relays p x start)
+  (setq relays (vl-remove-if-not '(lambda (item) (= "KV" (cadr item))) (sxpr:on-sheet s)))
+  (if (not relays)
+    (sx:bus us ue sx:vBusL sx:vBusN "L1,L2,L3")
+    (progn
+      (setq start (+ us 3.0))
+      (foreach p (vl-sort relays '(lambda (a b) (< (car a) (car b))))
+        (setq x (sxpr:axis p))
+        (sxpr:rail start (+ x 8.0) sx:vBusL sx:vBusN "L1,L2,L3" nil)
+        ;; QF и KV соединены только нижней петлёй. Сквозная линия здесь шунтировала бы KV.
+        ;; На выходе KV начало нейтрали сдвинуто вправо от вертикали фазы.
+        (setq start (+ x *sx-step* 4.0))
+        (sx:line (+ x *sx-step*) sx:vBusL start sx:vBusL sx:L))
+      (sxpr:rail start (- ue 1.0) sx:vBusL sx:vBusN "L1,L2,L3" T))))
+
+;;; Условное обозначение автомата на уровне остальных автоматов в щите.
+;;; Питающая точка ИБП может лежать на короткой перемычке ниже второй шины.
+(defun sxpr:breaker (x top bot name rating / y low parts n)
+  (setq y (- sx:vQFins sx:vQFcontact) low (- y 6.7)
+        parts (sx:qf-vals name rating)
+        n (if (member (nth 1 parts) '("3P" "4P")) 3 1))
+  (sx:line x top x y sx:L)
+  (sx:dot x top sx:L)
+  (sx:line (- x 0.45) (- y 0.45) (+ x 0.45) (+ y 0.45) sx:L)
+  (sx:line (- x 0.45) (+ y 0.45) (+ x 0.45) (- y 0.45) sx:L)
+  (sx:line (- x 3.4) (- y 0.6) x low sx:L)
+  (sx:line (- x 2.4) (- y 2.4) (- x 3.3) (- y 2.9) sx:L)
+  (sx:line (- x 3.3) (- y 2.9) (- x 2.3) (- y 4.7) sx:L)
+  (sx:line (- x 2.3) (- y 4.7) (- x 1.4) (- y 4.2) sx:L)
+  (sx:line x low x bot sx:L)
+  (sx:ticks x (- low 5.3) n sx:L)
+  (sxpr:label (- x 1.6) (+ y 10.1) 2.5 name 7.6 2)
+  (sxpr:label (- x 1.6) (+ y 7.0) 2.5 (nth 1 parts) 7.6 2)
+  (sxpr:label (- x 1.6) (+ y 3.9) 2.5 (nth 2 parts) 7.6 2)
+  (sxpr:label (+ x 6.5) (+ y 3.9) 2.2 (nth 3 parts) 5.4 1))
+
+(defun sxpr:relay (x vals / xr y yn)
+  (setq xr (+ x *sx-step*) y (- sx:vBusL 35.5) yn (- y 12.0))
+  (sxpr:breaker x sx:vBusL sx:inLow (nth 3 vals) (nth 4 vals))
+  (sx:dot (+ x 3.0) sx:vBusN sx:LN)
+  (sx:line (+ x 3.0) sx:vBusN (+ x 3.0) yn sx:LN)
+  (sx:line (+ x 3.0) yn x (- yn 3.0) sx:LN)
+  (sx:line x sx:inLow xr sx:inLow sx:L)
+  (sx:line xr sx:inLow xr (- y 3.0) sx:L)
+  (sx:dot xr (- y 8.0) sx:L)
+  (sx:ticks xr (- sx:vBusL 94.5) 3 sx:L)
+  (sx:rect (- xr 6.0) (- y 3.0) (+ xr 6.0) (+ y 3.0) sx:L)
+  (sxpr:label (- xr 7.0) y 2.5 (sxpr:value vals 0 "KV") 9.0 2)
+  (sxpr:label xr y 2.3 (sxpr:value vals 1 "< U <") 10.5 1)
+  (sxpr:label (- xr 1.8) (- y 10.5) 2.2 (nth 2 vals) 13.5 2)
+  (sx:line xr (+ y 3.0) xr sx:vBusL sx:L)
+  (sx:dot xr (+ y 7.0) sx:L)
+  (sx:ticks xr (+ y 14.5) 3 sx:L))
+
+;;; Ответвление от основной шины через предохранитель и разрядник на землю.
+;;; Точка отбора всегда на том же участке шины, что и все три места УЗИП.
+(defun sxpr:surge (x vals / a b y k)
+  (setq a (+ x *sx-step*) b (+ a *sx-step*) y (- sx:vBusL 26.0))
+  (sx:dot b sx:vBusL sx:L)
+  (sx:line b sx:vBusL b y sx:L)
+  (sx:line b y a y sx:L)
+  (sx:line a y a (- y 6.0) sx:L)
+  (sx:rect (- a 1.2) (- y 6.0) (+ a 1.2) (- y 14.0) sx:L)
+  (sxpr:label (- a 3.6) (- y 8.5) 2.5 (sxpr:value vals 0 "FU") 24.0 2)
+  (sxpr:label (- a 3.6) (- y 12.0) 2.4 (nth 1 vals) 24.0 2)
+  (sx:line a (- y 14.0) a (- y 22.0) sx:L)
+  (sx:rect (- a 2.0) (- y 22.0) (+ a 2.0) (- y 32.0) sx:L)
+  (sx:line a (- y 23.3) a (- y 30.0) sx:L)
+  (foreach k '(-1.1 1.1) (sx:line (+ a k) (- y 27.8) a (- y 30.0) sx:L))
+  (sxpr:label (- a 3.6) (- y 25.0) 2.5 (sxpr:value vals 2 "FV") 24.0 2)
+  (sxpr:label (- a 3.6) (- y 28.5) 2.4 (nth 3 vals) 24.0 2)
+  (sx:line a (- y 32.0) a (- y 38.0) sx:L)
+  (foreach k '(3.0 2.0 1.0)
+    (sx:line (- a k) (+ y -41.0 k) (+ a k) (+ y -41.0 k) sx:L)))
+
+;;; Выводы ИБП используют те же клеммы, проводник PE и УГО, что и отходящие линии.
+(defun sxpr:terminal (x name / blk ob sx:xtb sx:ugoDv)
+  (setq blk (sx:blk sx:bXT "SX_XT") sx:xtb sx:vXTbot sx:ugoDv 0.0
+        ob (sx:insv blk x sx:vXTtop 1.0 0.0 (list name) sx:BL))
+  (sx:xt-vis ob nil)
+  (sx:xt-label ob x)
+  (if (not (sx:blk-pe-p blk)) (sx:insv "SX_XTPE" x sx:vXTPE 1.0 0.0 nil sx:BL))
+  (sx:line (+ x 0.7) (- sx:vXTPE 0.7) (+ x 2.5) (- sx:vXTPE 2.5) sx:PE)
+  (sx:line (+ x 2.5) (- sx:vXTPE 2.5) (+ x 2.5) sx:vPE sx:PE)
+  (sx:dot (+ x 2.5) sx:vPE sx:PE)
+  (sx:draw-outlet nil x))
+
+;;; Байпас с двумя механически связанными контактами. Общий выход идёт на вторую шину.
+(defun sxpr:switch (a b name / y mid u)
+  (setq y (- sx:vBusL 49.0) mid (/ (+ a b) 2.0))
+  (sx:rect (- a 5.0) (- y 4.5) (+ b 3.0) (- y 26.5) sx:B)
+  (sxpr:label (- mid 1.0) (+ y 5.5) 2.5 name 18.0 1)
+  (sx:line a (- y 2.0) (+ a 2.0) y sx:L)
+  (sx:line (+ a 2.0) y (- b 2.0) y sx:L)
+  (sx:line (- b 2.0) y b (- y 2.0) sx:L)
+  (foreach u (list a b)
+    (sx:line u (- y 2.0) u (- y 12.5) sx:L)
+    (sx:dot u (- y 8.5) sx:L)
+    (sx:line (- u 3.5) (- y 12.5) u (- y 19.0) sx:L)
+    (sx:line u (- y 19.0) u sx:vXTtop sx:L)
+    (sx:dot u (- y 23.0) sx:L))
+  (sx:line (- a 3.5) (- y 12.5) a (- y 12.5) sx:L)
+  (sx:line (- a 2.0) (- y 15.3) (- b 2.0) (- y 15.3) sx:L)
+  (sx:line (- mid 3.0) (- y 15.3) (- mid 2.0) (- y 16.8) sx:L)
+  (sx:line (- mid 2.0) (- y 16.8) (- mid 1.0) (- y 15.3) sx:L)
+  (sx:line b (- y 2.0) b sx:vBus2L sx:L))
+
+(defun sxpr:ups (x vals ue / tap by a b q ret top)
+  (setq tap (max (- x 4.5) (+ (- ue (* *sx-sheet* *sx-step*)) 8.5))
+        by (+ x 17.0) a (+ x 25.0) b (+ x 40.0)
+        q (+ x (* 3.0 *sx-step*)) ret (+ x (* 4.0 *sx-step*)) top (- sx:vBusL 23.5))
+  (sx:dot tap sx:vBusL sx:L)
+  (sx:line tap sx:vBusL tap sx:vBus2L sx:L)
+  (sx:line tap sx:vBus2L by sx:vBus2L sx:L)
+  (sxpr:breaker x sx:vBus2L sx:vXTtop (sxpr:value vals 0 "QF1") (nth 1 vals))
+  (sx:line by sx:vBus2L by sx:vXTtop sx:L)
+  (sx:line by sx:vXTtop a sx:vXTtop sx:L)
+  (sx:line b sx:vXTtop q sx:vXTtop sx:L)
+  (sxpr:breaker q top sx:vXTtop (sxpr:value vals 2 "QF2") (nth 3 vals))
+  (sx:line q top ret top sx:L)
+  (sx:line ret top ret sx:vXTtop sx:L)
+  (sxpr:switch a b (sxpr:value vals 4 "QS"))
+  (sx:line b sx:vBus2L (+ b 6.0) sx:vBus2L sx:L)
+  (sxpr:rail (+ b 6.0) (- ue 1.0) sx:vBus2L sx:vBus2N
+             (sxpr:value vals 5 (sx:ru '(1048 1041 1055))) T)
+  (sxpr:terminal x (sxpr:value vals 6 "XT1"))
+  (sxpr:terminal ret (sxpr:value vals 7 "XT2")))
+
+(defun sxpr:one (item x panel / code vals)
+  (setq code (cadr item) vals (caddr item))
+  (cond ((= code "KV") (sxpr:relay x vals))
+        ((= code "SPD") (sxpr:surge x vals))
+        ((= code "UPS") (sxpr:ups x vals (* (1+ (sx:sheet (1- (car item)))) *sx-sheet* *sx-step*)))))
+
+(defun sxpr:draw (recs panel / item s)
+  (foreach item sxpr:details
+    (if (sx:wantS (setq s (sx:sheet (1- (car item)))))
+      (sx:ttry (strcat "S|" (itoa s))
+        (function (lambda () (sxpr:one item (sxpr:axis item) panel)))
+        (strcat "project " (cadr item) " " (itoa (car item)))))))
 (defun sx:snapshot (panel recs)
   (list panel (sx:signature (list sx:summary sx:sources sx:feeds sx:cats sx:models))
-        (list (sx:page-params) sx:breaks (sx:signature (list sx:nodes sx:nodeLines)))
+        (list (sx:page-params) sx:breaks (sx:signature (list sx:nodes sx:nodeLines sxpr:details sxpr:modules)))
         (mapcar 'sx:row-state recs)))
 (defun sx:row-delta (old new / reasons k tag)
   (setq k 4)
@@ -3245,6 +3717,7 @@
   (if old (vl-catch-all-apply 'setvar (list "CANNOSCALE" old))))
 
 (defun sx:main (upd / *error* sx:clear-panel sx:node-errors sx:node-groups sx:depth xnodes xaux sx:aux oldstate state changes
+                  xproject sxpr:details sxpr:modules
                   sx:saved-sheet undo-open preview sx:breaks sx:auto data recs panel pos i row draw oldcmd maxi sym probs xrow ridx pick dkeys ndel oldanno sx:retained)
   (defun *error* (msg)
     (if (and sx:doc undo-open) (vl-catch-all-apply 'vla-endundomark (list sx:doc)))
@@ -3318,6 +3791,7 @@
   (setq sx:P0 sx:inspt sx:R '(1.0 0.0) sx:D '(0.0 1.0) sx:ang 0.0)
   (sx:stg "read excel")
   (setq data (sx:read-data))
+  (setq xproject (sxpr:read panel data))
   (setq sx:wbsaved (sx:wb-saved) xnodes (sx:panel-rows panel (sx:ru '(1059 1079 1083 1099 95 1089 1093 1077 1084 1099)))
         xaux (sx:panel-rows panel (sx:ru '(1044 1086 1087 95 1082 1086 1085 1090 1072 1082 1090 1099))))
   (setq sx:summary (sx:read-summary panel))
@@ -3351,6 +3825,8 @@
   ;; v3.25: узлы каскада из программы «Объект» (<книга>.nodes.txt): линии узла — на его шину
   (if xnodes (sx:parse-nodes xnodes) (sx:nodes-read panel))
   (sx:aux-bind xaux recs)
+  (sxpr:bind xproject recs)
+  (sxpr:check-slots recs)
   (setq recs (sx:node-bind recs)
         sx:breaks (if sx:auto (sx:page-plan recs))
         recs (mapcar 'sx:layout-row recs)
@@ -3358,13 +3834,15 @@
         state (sx:snapshot panel recs)
         changes (sx:diff oldstate state))
   (if (and sx:part (or (and oldstate (not (equal (caddr oldstate) (caddr state))))
-                       (and (null oldstate) (or sx:breaks sx:nodes))))
+                       (and (null oldstate) (or sx:breaks sx:nodes sxpr:details sxpr:modules))))
     (sx:node-problem (sx:ru '(1056 1072 1079 1073 1080 1074 1082 1072 32 1080 1083 1080 32 1091 1079 1083 1099 32 1080 1079 1084 1077 1085 1080 1083 1080 1089 1100 46 32 1058 1088 1077 1073 1091 1077 1090 1089 1103 32 1087 1086 1083 1085 1086 1077 32 1086 1073 1085 1086 1074 1083 1077 1085 1080 1077 32 83 88 85 80 68 65 84 69 46))))
   (if (> sx:depth 2)
     (sx:announce (sx:ru '(1055 1083 1086 1090 1085 1099 1081 32 1082 1072 1089 1082 1072 1076 46 32 1055 1088 1086 1074 1077 1088 1100 1090 1077 32 1087 1086 1076 1087 1080 1089 1080 32 1074 1083 1086 1078 1077 1085 1085 1099 1093 32 1091 1079 1083 1086 1074 32 1087 1077 1088 1077 1076 32 1087 1077 1095 1072 1090 1100 1102 46))))
   (setq draw (vl-remove-if-not '(lambda (d) (sx:is1 d sx:cDraw)) recs))
+  (sxpr:check draw)
   (sx:node-check-order draw)
   (sx:heat-index draw)
+  (sxpr:warn-cables draw)
   (sx:log (strcat "recs=" (itoa (length recs)) " draw=" (itoa (length draw))))
   (if sx:part
     (progn
@@ -3383,7 +3861,7 @@
     (progn
       (sx:show-diff oldstate state changes)
       (if (and changes (not sx:batch)) (sx:highlight sx:P0 *sx-step* changes))))
-  (if (and upd (not sx:part) (not draw)) (sx:node-problem (sx:ru '(1053 1077 1090 32 1089 1090 1088 1086 1082 32 1076 1083 1103 32 1086 1073 1085 1086 1074 1083 1077 1085 1080 1103 46 32 1055 1088 1086 1074 1077 1088 1100 1090 1077 32 1089 1090 1086 1083 1073 1094 1099 32 65 44 32 66 32 1080 32 66 68 46))))
+  (if (and upd (not sx:part) (not draw) (not sxpr:details)) (sx:node-problem (sx:ru '(1053 1077 1090 32 1089 1090 1088 1086 1082 32 1076 1083 1103 32 1086 1073 1085 1086 1074 1083 1077 1085 1080 1103 46 32 1055 1088 1086 1074 1077 1088 1100 1090 1077 32 1089 1090 1086 1083 1073 1094 1099 32 65 44 32 66 32 1080 32 66 68 46))))
   (setq probs (append sx:node-errors probs))
   (if probs (sx:report probs) (sx:log "check: OK"))
   (if (or preview sx:node-errors (and sx:batch probs)
@@ -3450,6 +3928,7 @@
   (sx:stg "rows")    (sx:try (function (lambda () (sx:draw-rows draw))) "rows")
   (sx:stg "summary") (sx:try 'sx:draw-summary "summary")
   (sx:stg "sources") (sx:try 'sx:draw-sources "sources")
+  (sx:stg "project") (sx:try (function (lambda () (sxpr:draw recs panel))) "project")
   (sx:stg "done")
   (if (not sx:part)
     (progn

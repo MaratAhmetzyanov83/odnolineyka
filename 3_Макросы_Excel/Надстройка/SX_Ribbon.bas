@@ -32,6 +32,7 @@ End Sub
 ' ---------------------------------------------------------------- лента
 Public Sub SX_OnAction(control As Object)
     Select Case control.ID
+        Case "sxRowNodes": SX_RowNodesOpen
         Case "sxAddContact": SX_AddContact
         Case "sxFollowLine": SX_FollowLine
         Case "sxStart": SX_Start

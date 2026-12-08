@@ -16,6 +16,7 @@ Private Const MAN0 As Long = 8                  ' первая ручная гр
 Private Const FONT_PFX As String = "{\fGOST 2.304 type A|b0|i0|c0;"
 
 Private kjCells As String
+Private kjShared As Object
 Private kjErr As Long                           ' ячеек Excel с ошибкой (#Н/Д ...)
 Private kjNote As String                        ' замечания для итогового сообщения
 Private kjStamp As String                       ' полный путь к DWG штампа ("" — не менять)
@@ -127,7 +128,9 @@ Private Sub KJ_Run(forced As String, ask As Boolean, Optional pickStamp As Boole
     If ws Is Nothing Then KSay "В книге нет листа «" & KJ_SHEET & "».", vbExclamation: Exit Sub
 
     kjErr = 0: kjNote = "": kjCells = ""
+    On Error GoTo invalidRows
     Set rows = ReadRows(ws)
+    On Error GoTo 0
     If rows.Count = 0 Then KSay "На листе «" & KJ_SHEET & "» нет кабелей (столбец P пуст).", vbExclamation: Exit Sub
 
     If forced <> "" Then dwg = forced Else dwg = DwgPath(wb, ask)
@@ -152,6 +155,9 @@ Private Sub KJ_Run(forced As String, ask As Boolean, Optional pickStamp As Boole
         If kjErr > 0 Then kjNote = kjNote & vbLf & "Ячеек Excel с ошибкой (перенесены как есть): " & kjErr & "." & kjCells
         KSay msg & kjNote
     End If
+    Exit Sub
+invalidRows:
+    KSay Err.Description, vbExclamation
 End Sub
 
 ' Отметка для программы «Объект» (контроль актуальности КЖ): <книга>.kj.txt на этом ПК (LocalFile), UTF-8.
@@ -235,7 +241,130 @@ Private Function ReadRows(ws As Worksheet) As Collection
         End If
     Next r
     If nSkip > 0 Then kjNote = kjNote & vbLf & "Убрано из КЖ (список «кабели КЖ»): " & nSkip & "."
-    Set ReadRows = res
+    Set ReadRows = HBCables(ws.Parent, res)
+End Function
+
+' Сводим каналы HeatingBOX только при выпуске КЖ. Строки v3.12 остаются на месте.
+' Ключ линии включает щит. Группу определяет номер канала (резерв не сдвигает кабель).
+Private Function HBText(ByVal v As Variant) As String
+    If Not IsError(v) And Not IsNull(v) Then HBText = Trim$(CStr(v))
+End Function
+
+Private Function HBCables(ByVal wb As Workbook, ByVal rows As Collection) As Collection
+    Dim od As Worksheet, data As Variant, settings As Variant, item As Variant
+    Dim mods As Object, cfg As Object, groups As Object, heads As Object, members As Object, lines As Object
+    Dim i As Long, j As Long, ch As Long, branch As Long, total As Long, r As Long
+    Dim pn As String, moduleKey As String, key As String, bundleId As String, lineId As String, mark As String
+    Dim mergedRows As New Collection, desc As String, delim As Long, label As String, mode As String
+    Set HBCables = rows
+    Set kjShared = CreateObject("Scripting.Dictionary")
+    On Error Resume Next
+    Set od = wb.Worksheets("Однолинейка")
+    On Error GoTo 0
+    If od Is Nothing Then Exit Function
+    Set mods = CreateObject("Scripting.Dictionary")
+    Set cfg = CreateObject("Scripting.Dictionary")
+    Set groups = CreateObject("Scripting.Dictionary")
+    Set heads = CreateObject("Scripting.Dictionary")
+    Set members = CreateObject("Scripting.Dictionary")
+    Set lines = CreateObject("Scripting.Dictionary")
+    settings = SX_NodeRows(wb)
+    If IsArray(settings) Then
+        For i = LBound(settings, 1) To UBound(settings, 1)
+            If UCase$(HBText(settings(i, 2))) = "HB" Then
+                key = HBText(settings(i, 1)) & vbTab & HBText(settings(i, 3))
+                If cfg.Exists(key) Then Err.Raise 5, , "Повтор HeatingBOX на листе «Однолинейка», строка " & i
+                cfg.Add key, i
+            End If
+        Next i
+    End If
+    data = od.Range("A3:BL1000").Value2
+    For i = 1 To UBound(data)
+        pn = HBText(data(i, 1)) & vbTab
+        moduleKey = pn & HBText(data(i, 34))
+        If moduleKey <> pn And Not mods.Exists(moduleKey) Then
+            If SX_HBModel(data(i, 35)) Or SX_HBModel(data(i, 12)) Then
+                key = pn & HBText(data(i, 2))
+                r = 0
+                If cfg.Exists(key) Then
+                    r = cfg(key)
+                    cfg.Remove key
+                End If
+                mods.Add moduleKey, r
+            End If
+        End If
+    Next i
+    If cfg.Count Then Err.Raise 5, , "Проверьте первое место HeatingBOX на листе «Однолинейка»."
+    If mods.Count = 0 Then Exit Function
+    For i = 1 To UBound(data)
+        pn = HBText(data(i, 1)) & vbTab
+        moduleKey = pn & HBText(data(i, 34))
+        If Not mods.Exists(moduleKey) Then GoTo nextLine
+        r = mods(moduleKey)
+        If r > 0 Then
+            mode = HBText(settings(r, 4))
+            If mode = "1" Then GoTo nextLine
+            If mode <> "4" And mode <> "" Then Err.Raise 5, , "Недопустимый режим кабеля HeatingBOX."
+        End If
+        lineId = HBText(data(i, 18))
+        If lineId = "" Or HBText(data(i, 56)) <> "1" Or HBText(data(i, 51)) <> "1" Then GoTo nextLine
+        If HBText(data(i, 59)) = "R" Or HBText(data(i, 59)) = "=" Then GoTo nextLine
+        ch = Val(HBText(data(i, 15)))
+        If ch < 1 Or ch > 8 Then GoTo nextLine
+        branch = (ch - 1) \ 4
+        bundleId = moduleKey & vbTab & CStr(branch)
+        key = pn & lineId
+        If groups.Exists(key) Then Err.Raise 5, , "Повтор линии HeatingBOX в одном щите. Проверьте " & lineId
+        groups.Add key, bundleId
+        ' В подписи учитываем подключённые линии, включая ведомые без своей строки в КЖ.
+        members(bundleId) = members(bundleId) + 1
+        If Not heads.Exists(bundleId) Then
+            heads.Add bundleId, key
+            label = ""
+            If r > 0 Then label = HBText(settings(r, 5 + branch))
+            lines.Add bundleId, label
+        End If
+nextLine:
+    Next i
+    For Each item In rows
+        key = item(1) & vbTab & item(0)
+        If groups.Exists(key) Then
+            bundleId = groups(key)
+            If key = heads(bundleId) Then members("H" & vbTab & bundleId) = 1
+        End If
+    Next item
+    For Each item In rows
+        key = item(1) & vbTab & item(0)
+        If groups.Exists(key) Then
+            bundleId = groups(key)
+            If Not members.Exists("H" & vbTab & bundleId) Then Err.Raise 5, , "КЖ не содержит начало общего кабеля " & heads(bundleId)
+            If key <> heads(bundleId) Then
+                For j = MAN0 To NC - 1
+                    If item(j) <> "" Then Err.Raise 5, , "Ведомая линия " & item(0) & " содержит ручные данные КЖ. Сверьте их с началом кабеля."
+                Next j
+                kjShared(item(0)) = True
+                total = total + 1
+                GoTo nextCable
+            End If
+            desc = lines(bundleId)
+            If Len(desc) Then
+                delim = InStr(1, desc, " L=", vbTextCompare)
+                If delim Then
+                    item(3) = Trim$(Left$(desc, delim - 1))
+                    mark = Trim$(Mid$(desc, delim + 3))
+                    If Val(Replace(mark, ",", ".")) <= 0 Then Err.Raise 5, , "Проверьте длину общего кабеля " & item(0)
+                    item(7) = CStr(Val(Replace(mark, ",", ".")))
+                Else
+                    item(3) = desc
+                End If
+            End If
+            If members(bundleId) > 1 Then item(2) = item(2) & " (" & members(bundleId) & " кан.)"
+        End If
+        mergedRows.Add item
+nextCable:
+    Next item
+    If total Then kjNote = kjNote & vbLf & "HeatingBOX. В общие кабели включены дополнительные линии — " & total & ". Маркировка и трасса по первой линии."
+    Set HBCables = mergedRows
 End Function
 
 Private Function CellText(v As Variant, c As Range) As String
@@ -425,9 +554,13 @@ Private Function WriteDwg(dwg As String, rows As Collection, tpl As String, ByVa
         If kjDrop.Count > 0 Then doc.Activate: DropLayouts doc
         doc.Save
     Else
-        tmp = Fso.GetSpecialFolder(2) & "\sx_kj_" & Format(Now, "yymmdd_hhnnss") & ".dwg"
+        tmp = Fso.GetSpecialFolder(2) & "\sx_kj_" & Fso.GetBaseName(Fso.GetTempName) & ".dwg"
         db.SaveAs tmp
         Set db = Nothing
+        If kjDrop.Count > 0 Then
+            stage = "проверить вкладки во временной копии КЖ"
+            TrimKjCopy app, tmp
+        End If
         bak = LocalFile(Left(dwg, Len(dwg) - 4) & ".bak", True)
         If Fso.FileExists(dwg) Then
             stage = "заменить DWG (файл занят? закройте его у себя и у коллег)"
@@ -435,12 +568,6 @@ Private Function WriteDwg(dwg As String, rows As Collection, tpl As String, ByVa
         End If
         Fso.CopyFile tmp, dwg, True
         Fso.DeleteFile tmp
-        If kjDrop.Count > 0 Then
-            stage = "удалить лишние листы (AutoCAD откроет файл на секунду)"
-            Set doc = app.Documents.Open(dwg)
-            DropLayouts doc
-            doc.Close True
-        End If
         If Fso.FileExists(tmp & ".old") Then                ' .bak — прежняя версия (не промежуточная от AutoCAD)
             Fso.CopyFile tmp & ".old", bak, True
             Fso.DeleteFile tmp & ".old"
@@ -503,6 +630,12 @@ Private Function BuildKJ(db As Object, rows As Collection, tpl As String, app As
         Next i
     Next e
 
+    ' Не терять ручные отметки ведомых линий после перехода на общие кабели.
+    If Not kjShared Is Nothing Then
+        For Each a In man.Keys
+            If kjShared.Exists(CStr(a)) Then Err.Raise 5, , "В DWG у линии " & a & " есть ручные данные. Сверьте их с началом общего кабеля HeatingBOX."
+        Next a
+    End If
     ' вид таблицы — с образца
     ip = p.InsertionPoint: sty = p.StyleName: lay = p.Layer
     Set tc = p.TrueColor: lw = p.Lineweight                 ' в фоне новая таблица иначе пурпурная
@@ -719,6 +852,57 @@ Private Sub NextNumbers(br As Object, prev As Object)
             Next j
         End If
     Next i
+End Sub
+
+' ObjectDBX не умеет удалять вкладки. На скрытом экземпляре Documents.Open/Close
+' может зависнуть. Обрезаем только временную копию, затем перечитываем её до замены DWG.
+Private Sub TrimKjCopy(ByVal app As Object, ByVal tmp As String)
+    Dim exe As String, script As String, f As Object, db As Object, cmd As String
+    Dim q As String, leftCount As Long, version As String, reason As String, rc As Long, backup As String
+    On Error GoTo failed
+    q = Chr$(34)
+    exe = Fso.BuildPath(Fso.GetParentFolderName(app.FullName), "accoreconsole.exe")
+    If Not Fso.FileExists(exe) Then Err.Raise 5, , "Нет AutoCAD Core Console. Откройте КЖ в AutoCAD и повторите выпуск."
+    version = "ObjectDBX.AxDbDocument." & Split(app.Version, ".")(0)
+    Set db = app.GetInterfaceObject(version)
+    db.Open tmp
+    leftCount = db.Layouts.Count - 1 - kjDrop.Count
+    Set db = Nothing
+    If leftCount < 1 Then Err.Raise 5, , "Проверьте вкладки КЖ."
+    script = tmp & ".scr"
+    backup = Left$(tmp, Len(tmp) - 4) & ".bak"
+    If Fso.FileExists(backup) Then Err.Raise 5, , "Временное имя занято. Повторите выпуск."
+    Set f = Fso.CreateTextFile(script, False, False)
+    f.WriteLine "(setq sx:dict (cdr (assoc -1 (dictsearch (namedobjdict) ""ACAD_LAYOUT""))))"
+    f.WriteLine "(defun sx:ord (x) (cdr (assoc 71 (dictsearch sx:dict x))))"
+    f.WriteLine "(defun sx:layouts (/ rec res) (setq rec (dictnext sx:dict T)) (while rec (if (> (cdr (assoc 71 rec)) 0) (setq res (cons (cdr (assoc 1 (member '(100 . ""AcDbLayout"") rec))) res))) (setq rec (dictnext sx:dict))) res)"
+    f.WriteLine "(setq sx:lst (vl-sort (sx:layouts) '(lambda (a b) (< (sx:ord a) (sx:ord b)))))"
+    f.WriteLine "(setvar ""CTAB"" (car sx:lst))"
+    f.WriteLine "(setq sx:tail sx:lst) (repeat " & leftCount & " (setq sx:tail (cdr sx:tail)))"
+    f.WriteLine "(foreach name sx:tail (command ""_.-LAYOUT"" ""_Delete"" name))"
+    f.WriteLine "(if (= " & leftCount & " (length (sx:layouts))) (command ""_.QSAVE""))"
+    f.WriteLine "_.QUIT"
+    f.WriteLine "_Y"
+    f.Close
+    Set f = Nothing
+    cmd = q & exe & q & " /i " & q & tmp & q & " /s " & q & script & q
+    rc = CreateObject("WScript.Shell").Run(cmd, 0, True)
+    If rc <> 0 Then Err.Raise 5, , "Не удалось удалить лишние вкладки во временной копии КЖ."
+    Set db = app.GetInterfaceObject(version)
+    db.Open tmp
+    If db.Layouts.Count <> leftCount + 1 Then Err.Raise 5, , "Не совпало число вкладок КЖ. Проверьте копию."
+    Set db = Nothing
+    If Fso.FileExists(backup) Then Fso.DeleteFile backup
+    Fso.DeleteFile script
+    Exit Sub
+failed:
+    reason = Err.Description
+    On Error Resume Next
+    If Not f Is Nothing Then f.Close
+    Set db = Nothing
+    If Len(script) > 0 Then If Fso.FileExists(script) Then Fso.DeleteFile script
+    On Error GoTo 0
+    Err.Raise 5, , reason
 End Sub
 
 Private Sub DropLayouts(doc As Object)

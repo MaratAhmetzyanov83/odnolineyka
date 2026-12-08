@@ -240,6 +240,7 @@ skipRow:
         Next r
         If before = data.Count Then Err.Raise 5, , "Нет позиций с количеством."
         SX_AuxSummary src, wb
+        SX_NodeSummary src, wb
         If own Then src.Close False
         own = False
     Next f
