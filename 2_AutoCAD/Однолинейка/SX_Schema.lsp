@@ -1,5 +1,5 @@
 ﻿;;; ============================================================================
-;;;  SX_Schema.lsp  v3.40 —  однолинейная схема из Excel на ВАШИХ блоках
+;;;  SX_Schema.lsp  v3.41 —  однолинейная схема из Excel на ВАШИХ блоках
 ;;;
 ;;;  Команды:
 ;;;    SXDRAW    — окно: файл Excel, лист «Однолинейка», щит, точка вставки,
@@ -35,7 +35,7 @@
 ;;; ============================================================================
 
 (vl-load-com)
-(setq sx:ver "v3.40")
+(setq sx:ver "v3.41")
 
 
 ;;; ---------------------------------------------------------------- настройки
@@ -2581,6 +2581,20 @@
 ;;; One NCH8 contactor with its coil and KNX output occupies I:K.
 (defun sx:coil-p (q)
   (= (strcase (sx:s (sx:c q 9))) (strcat (sx:ru '(1050 1052)) " NCH8-20/20")))
+;; K = relay/channel@control-breaker. Bare references retain the legacy feed.
+(defun sx:coil-ref (q / raw pos)
+  (setq raw (sx:s (sx:c q 11)) pos (vl-string-search "@" raw))
+  (if pos (substr raw 1 pos) raw))
+(defun sx:coil-feed (q rows / raw pos src hits feed)
+  (setq raw (sx:s (sx:c q 11)) pos (vl-string-search "@" raw))
+  (if (null pos) q
+    (progn
+      (setq src (substr raw (+ pos 2))
+            hits (vl-remove-if-not '(lambda (r) (= src (sx:s (sx:c r sx:cQFown)))) rows))
+      (if (and (wcmatch src "QF#*,QFD#*") (/= src (sx:s (sx:c q sx:cQFown)))
+               (= (length hits) 1) (setq feed (car hits))
+               (member (sx:s (sx:c feed sx:cPh)) '("L1" "L2" "L3")))
+        feed))))
 (defun sx:coil-check (rows / ids channels modules r id ref pair mod ch g)
   (foreach r rows
     (setq mod (sx:s (sx:c r 13)))
@@ -2591,8 +2605,10 @@
   (foreach r rows
     (if (sx:coil-p r)
       (progn
-        (setq id (sx:s (sx:c r 10)) ref (sx:s (sx:c r 11)) pair (sx:split (vl-string-translate "/" " " ref))
+        (setq id (sx:s (sx:c r 10)) ref (sx:coil-ref r) pair (sx:split (vl-string-translate "/" " " ref))
               mod (car pair) ch (atoi (if (cadr pair) (cadr pair) "")) g (sx:s (sx:c r sx:cQFown)))
+        (if (not (sx:coil-feed r rows))
+          (sx:node-problem (strcat "NCH8 " id ": invalid control feed " (sx:s (sx:c r 11)))))
         (if (not (and (wcmatch id "KM-#,KM-##,KM-###") (/= (substr id 4 1) "0")
                       (not (member id ids)) (not (member ref channels)) (member mod modules)
                       (<= 1 ch 12) (= ref (strcat mod "/" (itoa ch)))
@@ -2621,7 +2637,7 @@
       (setq sx:mk-order (cons (cons (sx:i q) (setq seq (1+ seq))) sx:mk-order)))
     (if (sx:coil-p q)
       (progn
-        (setq ref (sx:s (sx:c q 11)) parts (sx:split (vl-string-translate "/" " " ref))
+        (setq ref (sx:coil-ref q) parts (sx:split (vl-string-translate "/" " " ref))
               mod (car parts) free nil)
         (foreach d (vl-sort rows '(lambda (a b) (< (sx:i a) (sx:i b))))
           (if (and (not free) (= (sx:s (sx:c d sx:cMod)) mod) (sx:c d sx:cCh)
@@ -2630,25 +2646,25 @@
                    (not (sx:content-p candidate)) (not (sx:has candidate sx:cLine))
                    (not (sxpr:at (sx:i candidate))) (not (assoc (sx:i d) sx:coils)))
             (setq free d)))
-        (if free (setq sx:coils (cons (list (sx:i free) (sx:u candidate) q (cadr parts)) sx:coils))
+        (if free (setq sx:coils (cons (list (sx:i free) (sx:u candidate) q (cadr parts) (sx:coil-feed q rows)) sx:coils))
           (sx:node-problem (strcat "No free adjacent relay position: " ref)))))))
 (defun sx:coil-draw (q u top / id ref y)
-  (setq id (sx:s (sx:c q 10)) ref (sx:s (sx:c q 11)) y (- top 9.94))
+  (setq id (sx:s (sx:c q 10)) ref (sx:coil-ref q) y (- top 9.94))
   (sx:line u top u y sx:L)
   (sx:insv "SX_KM" u y 1.0 0.0 (list "") sx:BL)
   (sx:coil-label (- u 6.7) (- y 2.6) 2.4 id sx:T 7.6)
   (sx:coil-label (- u 6.7) (- y 6.3) 2.1 (strcat "2P 20" (chr 1040)) sx:T 7.3)
   (sx:coil-label (+ u 5.3) (- y 3.5) 2.3 ref sx:KNX 8.2)
   (- y 10.0))
-(defun sx:coil-out (item / x q id ref src bot)
-  (setq x (cadr item) q (nth 2 item) id (sx:s (sx:c q 10)) ref (sx:s (sx:c q 11))
-        src (sx:s (sx:c q sx:cQFown)) bot (- sx:vChBase 15.0358))
+(defun sx:coil-out (item / x q id feed src bot)
+  (setq x (cadr item) q (nth 2 item) id (sx:s (sx:c q 10)) feed (nth 4 item)
+        src (sx:s (sx:c feed sx:cQFown)) bot (- sx:vChBase 15.0358))
   (sx:ins "SX_CH" x sx:vChBase (list (cons "CH" (nth 3 item))) sx:BL)
   (sx:insv sx:bCoil x bot 1.0 0.0 (list id) sx:BL)
   (sx:line x 166.0 x sx:vIN0 sx:L)
   (sx:line (- x 1.0) 165.2 x 163.6 sx:L)
   (sx:line (+ x 1.0) 165.2 x 163.6 sx:L)
-  (sx:coil-label x 168.0 2.2 (strcat (sx:s (sx:c q sx:cPh)) " " src) sx:T 13.0)
+  (sx:coil-label x 168.0 2.2 (strcat (sx:s (sx:c feed sx:cPh)) " " src) sx:T 13.0)
   (sx:line x bot x (- bot 1.0) sx:LN)
   (sx:line x (- bot 1.0) (+ x 2.7) (- bot 1.0) sx:LN)
   (sx:coil-label x (- bot 3.1) 2.1 (strcat "N " src) sx:T 13.0))
@@ -4940,12 +4956,13 @@
   (sx:stg "table")   (sx:try (function (lambda () (sx:draw-table recs))) "table")
   (if (or (not sx:part) sx:onlyS)
     (progn (sx:stg "sheets") (sx:try (function (lambda () (sx:draw-sheets draw panel))) "sheets")))
+  ;; Allocate ordinary PS numbers before WD, including on the first update.
+  (if sxwd:groups (setq draw (vl-remove-if 'sxwd:member draw)))
+  (sx:stg "groups")  (sx:try (function (lambda () (sx:draw-groups draw))) "groups")
   (if sxwd:groups
     (progn
       (sx:stg "WD")
-      (sx:try (function (lambda () (sxwd:draw sxwd:groups))) "WD")
-      (setq draw (vl-remove-if 'sxwd:member draw))))
-  (sx:stg "groups")  (sx:try (function (lambda () (sx:draw-groups draw))) "groups")
+      (sx:try (function (lambda () (sxwd:draw sxwd:groups))) "WD")))
   (sx:stg "modules") (sx:try (function (lambda () (sx:draw-modules draw))) "modules")
   (sx:stg "rows")    (sx:try (function (lambda () (sx:draw-rows draw))) "rows")
   (sx:stg "summary") (sx:try 'sx:draw-summary "summary")
