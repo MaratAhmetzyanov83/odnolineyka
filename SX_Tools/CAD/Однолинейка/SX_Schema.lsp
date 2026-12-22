@@ -1,5 +1,5 @@
 ﻿;;; ============================================================================
-;;;  SX_Schema.lsp  v3.36 —  однолинейная схема из Excel на ВАШИХ блоках
+;;;  SX_Schema.lsp  v3.37 —  однолинейная схема из Excel на ВАШИХ блоках
 ;;;
 ;;;  Команды:
 ;;;    SXDRAW    — окно: файл Excel, лист «Однолинейка», щит, точка вставки,
@@ -35,7 +35,7 @@
 ;;; ============================================================================
 
 (vl-load-com)
-(setq sx:ver "v3.36")
+(setq sx:ver "v3.37")
 
 
 ;;; ---------------------------------------------------------------- настройки
@@ -3266,6 +3266,21 @@
 (defun sx:feed-qsvis (q)
   (if (or (wcmatch (strcase (sx:s (sx:c q sx:cQFtxt))) "QS*") (wcmatch (strcase (sx:s (sx:c q 7))) "QS*")) "QS" "QF"))
 
+;; Метки плана в «Дом.1» не выводим на однолинейке. Убираем только
+;; значения по умолчанию (видны даже при ATTDISP ON), сохраняем прочие данные.
+(defun sx:dom-attr (ed / tag flags)
+  (setq tag (cdr (assoc 2 ed)) flags (assoc 70 ed))
+  (if (and tag flags (member (strcase tag) '("ED." "P." "KV." "K." "V." "H." "TE." "TE.K.")))
+    (progn
+      (if (= (cdr (assoc 1 ed)) tag) (setq ed (subst '(1 . "") (assoc 1 ed) ed)))
+      (subst (cons 70 (logior 1 (cdr flags))) flags ed))))
+(defun sx:dom-hide (ins / a ed changed)
+  (if (= 1 (cdr (assoc 66 (entget ins))))
+    (progn
+      (setq a ins)
+      (while (and (setq a (entnext a)) (= "ATTRIB" (cdr (assoc 0 (setq ed (entget a))))))
+        (if (setq changed (sx:dom-attr ed)) (entmod changed)))
+      (entupd ins))))
 (defun sx:draw-ugo (d u / sym spec blk ob)
   (if (sx:input-p d)
     (sx:draw-input d u)
@@ -3299,6 +3314,7 @@
       (if (nth 6 spec) (sx:dynset ob sx:pVis (nth 6 spec)))
       (cond ((nth 7 spec) (sx:aci ob (nth 7 spec)))
             ((/= sym "SOCKET") (sx:red ob)))
+      (if (and (= blk sx:bDom) (nth 6 spec)) (sx:dom-hide (vlax-vla-object->ename ob)))
       ob)))))))
 
 ;;; подпись клеммы: справа от кружков, на уровне верхнего, ниже перемычки
