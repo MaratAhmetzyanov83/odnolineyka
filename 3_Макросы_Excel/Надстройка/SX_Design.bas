@@ -14,7 +14,7 @@ Private Const CONTACTS As String = "Доп_контакты"
 ' Сохраняем только последний план. Из ячеек отчёта данные в проект не переносятся.
 Private mBook As Workbook, mView As Worksheet, mPlan As Collection
 Private mBefore As Variant, mLoads As Variant, mPreview As Variant
-Private mPanel As String, mApplied As Boolean
+Private mPanel As String, mDevicePlan As Boolean, mWritten As Collection
 
 Private Function Dict() As Object
     Set Dict = CreateObject("Scripting.Dictionary")
@@ -501,14 +501,20 @@ Private Function Report(ByVal wb As Workbook, ByVal p As String, ByVal title As 
     Set Report = ws
 End Function
 
+Private Function SameRow(ByRef a As Variant, ByVal i As Long, ByRef b As Variant, ByVal k As Long) As Boolean
+    Dim j As Long
+    For j = 1 To UBound(a, 2)
+        If VarType(a(i, j)) <> VarType(b(k, j)) Then Exit Function
+        If StrComp(CStr(a(i, j)), CStr(b(k, j)), vbBinaryCompare) <> 0 Then Exit Function
+    Next j
+    SameRow = True
+End Function
+
 Private Function EqualGrid(ByRef a As Variant, ByRef b As Variant) As Boolean
-    Dim i As Long, j As Long
+    Dim i As Long
     If UBound(a, 1) <> UBound(b, 1) Or UBound(a, 2) <> UBound(b, 2) Then Exit Function
     For i = 1 To UBound(a, 1)
-        For j = 1 To UBound(a, 2)
-            If VarType(a(i, j)) <> VarType(b(i, j)) Then Exit Function
-            If StrComp(CStr(a(i, j)), CStr(b(i, j)), vbBinaryCompare) <> 0 Then Exit Function
-        Next j
+        If Not SameRow(a, i, b, i) Then Exit Function
     Next i
     EqualGrid = True
 End Function
@@ -516,11 +522,11 @@ End Function
 Private Sub RememberState()
     mBefore = mBook.Worksheets(SCHEME).Range("A1:CK" & LASTROW).Value2
     mLoads = mBook.Worksheets(LOADS).Range("C1:G" & LASTROW).Value2
-    mPreview = mView.Range("B9").Resize(mView.UsedRange.Rows.Count - HEADER + 1, 7).Value2
 End Sub
 
-Private Sub AttachPlan(ByVal wb As Workbook, ByVal ws As Worksheet, ByVal p As String, ByVal edits As Collection)
-    Dim button As Object
+Private Sub AttachPlan(ByVal wb As Workbook, ByVal ws As Worksheet, ByVal p As String, ByVal edits As Collection, _
+                       Optional ByVal devices As Boolean = False)
+    Dim button As Object, n As Long, marks As Range
     If edits.Count = 0 Then Exit Sub
     If wb.ReadOnly Then
         ws.Range("B7").Value2 = "Книга открыта только для чтения. Запись недоступна."
@@ -530,13 +536,68 @@ Private Sub AttachPlan(ByVal wb As Workbook, ByVal ws As Worksheet, ByVal p As S
     Set mView = ws
     Set mPlan = edits
     mPanel = p
-    mApplied = False
+    mDevicePlan = devices
+    Set mWritten = Nothing
+    n = ws.AutoFilter.Range.Rows.Count - 1
+    mPreview = ws.Range("B9").Resize(n, 7).Value2
     Set button = ws.Buttons.Add(ws.Range("G2").Left, ws.Range("G2").Top + 1, 125, 22)
     button.Name = "SX_Apply"
     button.Caption = "Применить (" & edits.Count & ")"
     button.OnAction = "'" & Replace(ThisWorkbook.Name, "'", "''") & "'!SX_ApplyDesign"
+    If devices Then
+        button.Width = 158
+        button.Caption = "Применить отмеченные"
+        ws.AutoFilterMode = False
+        ws.Columns("A").ColumnWidth = 14
+        With ws.Cells(HEADER, 1)
+            .Value2 = "Отметка"
+            .Interior.Color = ws.Cells(HEADER, 2).Interior.Color
+            .Font.Color = vbWhite
+            .Font.Bold = True
+        End With
+        Set marks = ws.Range("A9").Resize(n)
+        marks.HorizontalAlignment = xlCenter
+        marks.Interior.Color = RGB(235, 245, 253)
+        marks.Validation.Add xlValidateList, xlValidAlertStop, , "Да"
+        marks.Validation.ErrorMessage = "Выберите «Да» или очистите отметку."
+        marks.Validation.ShowError = True
+        With marks.FormatConditions.Add(xlExpression, , "=$B9=""Пропуск""")
+            .Interior.Color = RGB(229, 229, 229)
+        End With
+        ws.Range("A8").Resize(n + 1, 8).AutoFilter
+        ws.Range("B4").Formula = "=""Отмечено видимых: ""&SUBTOTAL(103," & marks.Address & ")&"" из " & edits.Count & """"
+    End If
     RememberState
 End Sub
+
+Private Function MarkedDevices(ByRef grid As Variant, ByVal undoing As Boolean) As Collection
+    Dim original As Object, batch As New Collection, i As Long, addr As String, cell As Range
+    Set original = Dict()
+    For i = 1 To UBound(mPreview, 1)
+        original.Add CStr(mPreview(i, 2)), i
+    Next i
+    If Application.CountA(mView.Range("C9:C" & mView.Rows.Count)) <> original.Count Then Fail "Список замен изменён. Повторите предпросмотр."
+    For i = 1 To UBound(grid, 1)
+        addr = Txt(grid(i, 2))
+        If Not original.Exists(addr) Then Fail "Адрес в отчёте изменён или повторяется. Повторите предпросмотр."
+        If Not SameRow(grid, i, mPreview, CLng(original(addr))) Then Fail "Отчёт изменён. Повторите предпросмотр."
+        original.Remove addr
+        Set cell = mView.Cells(HEADER + i, 1)
+        If Not undoing And Not cell.EntireRow.Hidden Then
+            If Not IsEmpty(cell.Value2) Then
+                If cell.HasFormula Or Txt(cell.Value2) <> "Да" Then Fail "В " & cell.Address(False, False) & " выберите «Да» или очистите отметку."
+                If grid(i, 1) <> "Замена" Then Fail "Ячейка " & addr & " пропущена. Снимите отметку."
+                batch.Add mPlan(addr)
+            End If
+        End If
+    Next i
+    If undoing Then
+        Set MarkedDevices = mWritten
+    Else
+        If batch.Count = 0 Then Fail "Нет отмеченных видимых замен. Выберите «Да» в столбце «Отметка»."
+        Set MarkedDevices = batch
+    End If
+End Function
 
 Private Sub PutValue(ByVal target As Range, ByVal v As Variant)
     If IsEmpty(v) Then
@@ -552,6 +613,7 @@ Public Sub SX_ApplyDesign()
     Dim wb As Workbook, found As Boolean, a As Variant, edit As Variant, target As Range
     Dim screen As Boolean, events As Boolean, completed As Long, i As Long, dest As Long, src As Long
     Dim question As String, message As String, rollbackFailed As Boolean, viewGrid As Variant, calc As Long
+    Dim batch As Collection, undoing As Boolean
     events = Application.EnableEvents
     screen = Application.ScreenUpdating
     calc = Application.Calculation
@@ -568,30 +630,40 @@ Public Sub SX_ApplyDesign()
     a = mBook.Worksheets(LOADS).Range("C1:G" & LASTROW).Value2
     If Not EqualGrid(a, mLoads) Then Fail "Нагрузки изменились. Повторите предпросмотр."
     viewGrid = mView.Range("B9").Resize(UBound(mPreview, 1), UBound(mPreview, 2)).Value2
-    If Not EqualGrid(viewGrid, mPreview) Then Fail "Отчёт изменён. Повторите предпросмотр."
+    undoing = Not mWritten Is Nothing
+    If mDevicePlan Then
+        Set batch = MarkedDevices(viewGrid, undoing)
+    Else
+        If Not EqualGrid(viewGrid, mPreview) Then Fail "Отчёт изменён. Повторите предпросмотр."
+        Set batch = mPlan
+    End If
     src = 3
     dest = 4
     question = "Применить"
-    If mApplied Then
+    If undoing Then
         src = 4
         dest = 3
         question = "Отменить"
     End If
-    For Each edit In mPlan
+    For Each edit In batch
         Set target = mBook.Worksheets(edit(0)).Cells(edit(1), edit(2))
         If target.HasFormula Or target.MergeCells Then Fail "В ячейке " & target.Address & " формула или объединение."
         If target.Parent.ProtectContents And target.Locked Then Fail "Ячейка " & target.Address & " защищена."
         If StrComp(CStr(target.Value2), CStr(edit(src)), vbBinaryCompare) <> 0 Then Fail "Данные изменились. Повторите предпросмотр."
     Next edit
-    question = question & " все изменения (" & mPlan.Count & ") в щите «" & mPanel & "»?" & vbCrLf & _
-        mBook.Name & vbCrLf & "Фильтр отчёта не меняет состав правок. Сохраните книгу самостоятельно."
+    If mDevicePlan Then
+        question = question & " " & batch.Count & " из " & mPlan.Count & " в щите «" & mPanel & "»?" & vbCrLf & mBook.Name
+    Else
+        question = question & " все изменения (" & mPlan.Count & ") в щите «" & mPanel & "»?" & vbCrLf & _
+            mBook.Name & vbCrLf & "Фильтр отчёта не меняет состав правок. Сохраните книгу самостоятельно."
+    End If
     If Not SX_Quiet Then
         If MsgBox(question, vbQuestion + vbYesNo + vbDefaultButton2, "Проектирование") <> vbYes Then Exit Sub
     End If
     Application.EnableEvents = False
     Application.ScreenUpdating = False
-    If mPlan.Count > 1 Then Application.Calculation = xlCalculationManual
-    For Each edit In mPlan
+    If batch.Count > 1 Then Application.Calculation = xlCalculationManual
+    For Each edit In batch
         Set target = mBook.Worksheets(edit(0)).Cells(edit(1), edit(2))
         PutValue target, edit(dest)
         completed = completed + 1
@@ -599,8 +671,8 @@ Public Sub SX_ApplyDesign()
     Next edit
     If Application.Calculation <> calc Then Application.Calculation = calc
     a = ReadScheme(mBook)
-    If Not mApplied Then
-        For Each edit In mPlan
+    If Not undoing Then
+        For Each edit In batch
             If edit(0) = LOADS Then
                 If Txt(a(edit(5), 22)) <> "L" & CStr(edit(4)) Then Fail "Фаза не обновилась. Проверьте формулу G в «Нагрузка_щитов»."
             End If
@@ -608,13 +680,14 @@ Public Sub SX_ApplyDesign()
     End If
     RememberState
     completed = 0
-    mApplied = Not mApplied
-    If mApplied Then
-        SX_LastMsg = "Изменено ячеек — " & mPlan.Count & ". Проверьте и сохраните «" & mBook.Name & "»."
+    If Not undoing Then
+        Set mWritten = batch
+        SX_LastMsg = "Изменено ячеек — " & batch.Count & ". Проверьте и сохраните «" & mBook.Name & "»."
         mView.Buttons("SX_Apply").Caption = "Отменить запись"
     Else
-        SX_LastMsg = "Восстановлено ячеек — " & mPlan.Count & "."
-        mView.Buttons("SX_Apply").Caption = "Применить снова"
+        Set mWritten = Nothing
+        SX_LastMsg = "Восстановлено ячеек — " & batch.Count & "."
+        mView.Buttons("SX_Apply").Caption = IIf(mDevicePlan, "Применить отмеченные", "Применить снова")
     End If
     mView.Range("B7").Value2 = SX_LastMsg
     Application.ScreenUpdating = screen
@@ -626,7 +699,7 @@ problem:
     If completed > 0 Then
         For i = completed To 1 Step -1
             Err.Clear
-            edit = mPlan(i)
+            edit = batch(i)
             PutValue mBook.Worksheets(edit(0)).Cells(edit(1), edit(2)), edit(src)
             If Err.Number <> 0 Then rollbackFailed = True
         Next i
@@ -670,7 +743,7 @@ Private Function DevicePlan(ByVal wb As Workbook, ByRef a As Variant, ByVal p As
                     If cell.HasFormula Or cell.MergeCells Then note = "Формула или объединение.": rowLabel = "Пропуск"
                     If wb.Worksheets(SCHEME).ProtectContents And cell.Locked Then note = "Ячейка защищена.": rowLabel = "Пропуск"
                     If rowLabel = "Замена" Then
-                        edits.Add Array(SCHEME, r, dest, a(r, dest), replacement)
+                        edits.Add Array(SCHEME, r, dest, a(r, dest), replacement), Letter(dest) & r
                     Else
                         blocked = blocked + 1
                     End If
@@ -680,10 +753,10 @@ Private Function DevicePlan(ByVal wb As Workbook, ByRef a As Variant, ByVal p As
         End If
     Next r
     Set ws = Report(wb, p, "Замена аппаратов", "К записи — " & edits.Count & ". Пропущено — " & blocked & ".", _
-        "Проверьте все строки. Нажмите «Применить» или закройте отчёт без записи.", _
+        "В столбце A отметьте нужные замены словом «Да». Кнопка применяет только видимые отмеченные строки.", _
         Array("Действие", "Ячейка", "Место", "Линия", "Было", "Стало", "Примечание"), Array(16, 13, 11, 20, 25, 25, 33), rows)
     If edits.Count = 0 Then ws.Range("B7").Value2 = "Нет подходящих ячеек. Проверьте поле и точное обозначение."
-    AttachPlan wb, ws, p, edits
+    AttachPlan wb, ws, p, edits, True
     DevicePlan = edits.Count
 End Function
 

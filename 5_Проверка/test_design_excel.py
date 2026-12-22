@@ -120,6 +120,8 @@ def verify(app, temp, addin):
     sheet.Range("I35").Value2 = original
     out.Close(False)
     out, rows, n = report("replace", original, "МК-5-2", "I")
+    assert "Нет отмеченных" in apply() and sheet.Range("I35").Value2 == original
+    out.ActiveSheet.Range("A9").Value2 = "Да"
     assert "Изменено" in apply() and sheet.Range("I35").Value2 == "МК-5-2"
     assert "Восстановлено" in apply() and sheet.Range("I35").Value2 == original
     assert "Изменено" in apply()
@@ -137,6 +139,42 @@ def verify(app, temp, addin):
     assert n == 0, rows[:3]
     assert old.Name == previous.name
     out.Close(False)
+
+    # В одной строке схемы есть несколько аппаратов. Сортируем весь отчёт,
+    # скрываем отмеченную строку фильтром, затем меняем отметки перед отменой.
+    saved = {k: sheet.Range(k).Formula for k in ("I34", "J35", "K35")}
+    sheet.Range("I34").Value2 = original
+    sheet.Range("J35").Value2 = original
+    sheet.Range("K35").Formula = f'="{original}"'
+    out, _, n = report("replace", original, "МК-5-2", "I-K")
+    assert n == 3
+    view = out.Worksheets(1)
+    assert view.Buttons("SX_Apply").Caption == "Применить отмеченные"
+    table = view.AutoFilter.Range
+    assert table.Address == "$A$8:$H$12"
+    table.Sort(Key1=view.Range("C9"), Order1=2, Header=1)
+    mark = {view.Cells(r, 3).Value2: view.Cells(r, 1) for r in range(9, 13)}
+    assert set(mark) == {"I34", "I35", "J35", "K35"}
+    mark["K35"].Value2 = "Да"
+    assert "пропущена" in apply() and sheet.Range("K35").HasFormula
+    mark["K35"].ClearContents()
+    mark["I34"].Value2 = mark["J35"].Value2 = "Да"
+    table.AutoFilter(Field=3, Criteria1="<>I34")
+    assert view.Range("B4").Value2 == "Отмечено видимых: 1 из 3"
+    assert "Изменено ячеек — 1" in apply()
+    assert [sheet.Range(k).Value2 for k in ("I34", "I35", "J35")] == [original, original, "МК-5-2"]
+    view.ShowAllData()
+    mark["J35"].ClearContents()
+    mark["I35"].Value2 = "Да"
+    table.AutoFilter(Field=3, Criteria1="<>J35")
+    assert "Восстановлено ячеек — 1" in apply()
+    assert all(sheet.Range(k).Value2 == original for k in mark)
+    assert "Изменено ячеек — 2" in apply()
+    assert [sheet.Range(k).Value2 for k in ("I34", "I35", "J35")] == ["МК-5-2", "МК-5-2", original]
+    assert "Восстановлено ячеек — 2" in apply()
+    out.Close(False)
+    for k, v in saved.items():
+        sheet.Range(k).Formula = v
     old.Close(False)
     assert initial == (book.Sheets.Count, book.ProtectStructure, sheet.ProtectContents, loads.ProtectContents)
 
