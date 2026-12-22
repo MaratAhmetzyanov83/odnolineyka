@@ -1,5 +1,5 @@
 ﻿;;; ============================================================================
-;;;  SX_Schema.lsp  v3.39 —  однолинейная схема из Excel на ВАШИХ блоках
+;;;  SX_Schema.lsp  v3.40 —  однолинейная схема из Excel на ВАШИХ блоках
 ;;;
 ;;;  Команды:
 ;;;    SXDRAW    — окно: файл Excel, лист «Однолинейка», щит, точка вставки,
@@ -35,7 +35,7 @@
 ;;; ============================================================================
 
 (vl-load-com)
-(setq sx:ver "v3.39")
+(setq sx:ver "v3.40")
 
 
 ;;; ---------------------------------------------------------------- настройки
@@ -552,7 +552,7 @@
       (foreach a atts
         (if (< k (length vals)) (vla-put-textstring a (sx:s (nth k vals))))
         (if (and (/= (vla-get-textstring a) "") (member name (list sx:bQF "SX_QF" "SX_QS" "SX_PSB" "SX_PSB104" "SX_PSU" "SX_PSK" "SX_DEV")))
-          (sx:attfit a (max 3.0 (- (* 0.5 *sx-step*) 1.3))))
+          (sx:attfit a (max 3.0 (- (* 0.5 *sx-step*) (if (and (= name "SX_PSB") sxwd:feeding) 3.7 1.3)))))
         (setq k (1+ k)))))
   ob)
 
@@ -999,6 +999,215 @@
     (foreach x (cdr feeds) (if (< x right) (sx:dot x y sx:KNX)))))
 
 
+(defun sx:make-ps (force)
+  (sx:defblock "SX_PSB" (list (bLc 0.0 0.0 0.0 -2.5 0) (bCc 0.0 -5.0 2.5 0) (bCc 0.0 -8.75 2.5 0)
+                              (bLc 0.0 -11.25 0.0 -13.75 0)
+                              (bAtt "POS" -3.4 -5.48 2.5 "R" 0.0 nil) (bAtt "W" -3.4 -9.14 2.5 "R" 0.0 nil)
+                              (bAtt "V" -3.4 -12.91 2.5 "R" 0.0 nil)) force))
+
+;;; HDL: узел датчиков протечки. Строки модуля могут переходить на другой лист.
+(defun sxwd:cap (d / m)
+  (setq m (strcase (sx:clean (sx:c d sx:cModel))))
+  (cond ((member m '("HDL M/S24.1" "M/S24.1")) 24)
+        ((member m '("HDL M/S48.1" "M/S48.1")) 48)))
+(defun sxwd:id (d) (sx:s (sx:c d sx:cMod)))
+(defun sxwd:line-p (d)
+  (wcmatch (strcase (sx:clean (sx:c d sx:cLine))) "WD,WD.*,WD-*,WD#*"))
+(defun sxwd:active (d)
+  (and (sx:has d sx:cLine)
+       (not (member (strcase (sx:clean (sx:c d sx:cLine))) (list (sx:ru '(1056 1045 1047 1045 1056 1042)) (sx:ru '(1056 1077 1079 1077 1088 1074)) "RESERVE")))))
+(defun sxwd:member (d)
+  (and (assoc (sxwd:id d) sxwd:groups)
+       (or (sx:has d sx:cCh) (sx:has d sx:cLine) (sx:has d sx:cQFown))))
+(defun sxwd:channel (d) (sx:n (sx:c d sx:cCh)))
+(defun sxwd:valid-ps (s / p)
+  (setq p (sx:ps-label s "PS"))
+  (and (> (atof (cadr p)) 0) (= 12.0 (atof (caddr p)))))
+(defun sxwd:index (draw / sxwd:groups d id g q prev ch item)
+  (foreach d draw
+    (if (and (sxwd:cap d) (sxwd:line-p d) (not (assoc (sxwd:id d) sxwd:groups)))
+      (setq sxwd:groups (cons (list (sxwd:id d)) sxwd:groups))))
+  (foreach item sxwd:groups
+    (setq id (car item)
+          g (vl-remove-if-not '(lambda (d) (and (= id (sxwd:id d)) (sxwd:member d))) draw)
+          q (car g) prev nil)
+    (if (or (= id "") (not (sx:has q sx:cQFown))
+            (/= (sx:s (sx:c q sx:cDevC1)) "PS")
+            (not (sxwd:valid-ps (sx:c q sx:cDev1))))
+      (sx:node-problem (strcat id (sx:ru '(32 87 68 46 32 1042 32 1087 1077 1088 1074 1086 1081 32 1089 1090 1088 1086 1082 1077 32 1085 1091 1078 1085 1099 32 1072 1074 1090 1086 1084 1072 1090 32 69 32 1080 32 1041 1055 32 1074 32 73 44 32 1085 1072 1087 1088 1080 1084 1077 1088 32 1041 1055 32 80 83 46 52 124 54 48 32 87 124 49 50 32 86 32 68 67)))))
+    (foreach d g
+      (setq ch (sxwd:channel d))
+      (if (or (not (sxwd:cap d)) (/= (sxwd:cap d) (sxwd:cap q))
+              (< ch 1) (> ch (sxwd:cap d)) (/= ch (fix ch))
+              (and prev (or (/= (sx:i d) (1+ (sx:i prev))) (<= ch (sxwd:channel prev))
+                            (sx:has d sx:cQFown) (sx:has d 9)))
+              (not (sx:modkey d)) (sx:has d 10) (sx:has d 11)
+              (and (sxwd:active d) (not (sxwd:line-p d))))
+        (sx:node-problem (strcat id " WD B" (itoa (1+ (sx:i d))) (sx:ru '(46 32 1055 1088 1086 1074 1077 1088 1100 1090 1077 32 1087 1086 1088 1103 1076 1086 1082 32 1084 1077 1089 1090 44 32 1085 1086 1084 1077 1088 1072 32 1082 1072 1085 1072 1083 1086 1074 32 1080 32 1072 1087 1087 1072 1088 1072 1090 1099 46 32 1056 1077 1079 1077 1088 1074 32 1091 1082 1072 1078 1080 1090 1077 32 1074 32 78 46)))))
+      (setq prev d))
+    (setq sxwd:groups (subst (cons id g) item sxwd:groups)))
+  sxwd:groups)
+
+;;; Вид четырёхпроводного датчика из SkyView, блок *U173. Без скрытого атрибута.
+(defun sxwd:blocks (/ shapes)
+  (if (not (tblsearch "BLOCK" "SX_WD_SENSOR"))
+    (progn
+      (setq shapes '(
+        ((0 . "ARC") (100 . "AcDbEntity") (67 . 0) (8 . "0") (370 . 25) (100 . "AcDbCircle") (10 0.0 -7.5 0.0) (40 . 7.5) (210 0.0 0.0 1.0) (100 . "AcDbArc") (50 . 3.14159) (51 . 0.0))
+        ((0 . "LWPOLYLINE") (100 . "AcDbEntity") (67 . 0) (8 . "0") (370 . 25) (100 . "AcDbPolyline") (90 . 6) (70 . 0) (43 . 0.0) (38 . 0.0) (39 . 0.0) (10 7.5 -7.5) (10 7.5 -0.75) (10 6.75 0.0) (10 -6.75 0.0) (10 -7.5 -0.75) (10 -7.5 -7.5) (210 0.0 0.0 1.0))
+        ((0 . "MTEXT") (100 . "AcDbEntity") (67 . 0) (8 . "0") (370 . 25) (100 . "AcDbMText") (10 0.0 -8.32 0.0) (40 . 2.15) (41 . 10.9771) (46 . 0.0) (71 . 5) (72 . 5) (1 . "\\pxsm0.6;{\\W0.68;\\U+0434\\U+0430\\U+0442\\U+0447\\U+0438\\U+043A \\U+043F\\U+0440\\U+043E\\U+0442\\U+0435\\U+0447\\U+043A\\U+0438}") (7 . "UNC_A") (210 0.0 0.0 1.0) (11 1.0 0.0 0.0) (42 . 9.29235) (43 . 5.00134) (50 . 0.0) (73 . 1) (44 . 1.0))
+        ((0 . "MTEXT") (100 . "AcDbEntity") (67 . 0) (8 . "0") (370 . 25) (100 . "AcDbMText") (10 -4.83684 -4.5074 0.0) (40 . 1.7) (41 . 4.58149) (46 . 0.0) (71 . 1) (72 . 5) (1 . "12V+") (7 . "UNC_A") (210 0.0 0.0 1.0) (11 6.12323e-17 1.0 0.0) (42 . 3.71108) (43 . 1.70122) (50 . 1.5708) (73 . 1) (44 . 1.0))
+        ((0 . "MTEXT") (100 . "AcDbEntity") (67 . 0) (8 . "0") (370 . 25) (100 . "AcDbMText") (10 -2.21184 -4.5074 0.0) (40 . 1.7) (41 . 4.58149) (46 . 0.0) (71 . 1) (72 . 5) (1 . "12V-") (7 . "UNC_A") (210 0.0 0.0 1.0) (11 6.12323e-17 1.0 0.0) (42 . 3.71108) (43 . 1.70122) (50 . 1.5708) (73 . 1) (44 . 1.0))
+        ((0 . "MTEXT") (100 . "AcDbEntity") (67 . 0) (8 . "0") (370 . 25) (100 . "AcDbMText") (10 0.413164 -4.5074 0.0) (40 . 1.7) (41 . 4.58149) (46 . 0.0) (71 . 1) (72 . 5) (1 . "REL") (7 . "UNC_A") (210 0.0 0.0 1.0) (11 6.12323e-17 1.0 0.0) (42 . 2.67334) (43 . 1.70122) (50 . 1.5708) (73 . 1) (44 . 1.0))
+        ((0 . "LWPOLYLINE") (100 . "AcDbEntity") (67 . 0) (8 . "0") (370 . 25) (100 . "AcDbPolyline") (90 . 4) (70 . 1) (43 . 0.0) (38 . 0.0) (39 . 0.0) (10 -5.25 -4.90654) (10 -5.25 0.0) (10 -2.625 0.0) (10 -2.625 -4.90654) (210 0.0 0.0 1.0))
+        ((0 . "LWPOLYLINE") (100 . "AcDbEntity") (67 . 0) (8 . "0") (370 . 25) (100 . "AcDbPolyline") (90 . 4) (70 . 1) (43 . 0.0) (38 . 0.0) (39 . 0.0) (10 -2.625 -4.90654) (10 -2.625 0.0) (10 0.0 0.0) (10 0.0 -4.90654) (210 0.0 0.0 1.0))
+        ((0 . "LWPOLYLINE") (100 . "AcDbEntity") (67 . 0) (8 . "0") (370 . 25) (100 . "AcDbPolyline") (90 . 4) (70 . 1) (43 . 0.0) (38 . 0.0) (39 . 0.0) (10 0.0 -4.90654) (10 0.0 0.0) (10 2.625 0.0) (10 2.625 -4.90654) (210 0.0 0.0 1.0))
+        ((0 . "MTEXT") (100 . "AcDbEntity") (67 . 0) (8 . "0") (370 . 25) (100 . "AcDbMText") (10 3.03816 -4.5074 0.0) (40 . 1.7) (41 . 4.58149) (46 . 0.0) (71 . 1) (72 . 5) (1 . "REL") (7 . "UNC_A") (210 0.0 0.0 1.0) (11 6.12323e-17 1.0 0.0) (42 . 2.67334) (43 . 1.70122) (50 . 1.5708) (73 . 1) (44 . 1.0))
+        ((0 . "LWPOLYLINE") (100 . "AcDbEntity") (67 . 0) (8 . "0") (370 . 25) (100 . "AcDbPolyline") (90 . 4) (70 . 1) (43 . 0.0) (38 . 0.0) (39 . 0.0) (10 2.625 -4.90654) (10 2.625 0.0) (10 5.25 0.0) (10 5.25 -4.90654) (210 0.0 0.0 1.0))
+        ((0 . "MTEXT") (100 . "AcDbEntity") (67 . 0) (8 . "0") (370 . 25) (100 . "AcDbMText") (10 -1.55 -11.2 0.0) (40 . 1.875) (41 . 3.11627) (46 . 0.0) (71 . 1) (72 . 5) (1 . "YE") (7 . "UNC_A") (210 0.0 0.0 1.0) (11 1.0 0.0 0.0) (42 . 2.14573) (43 . 1.87634) (50 . 0.0) (73 . 1) (44 . 1.0))
+        ((0 . "HATCH") (100 . "AcDbEntity") (67 . 0) (8 . "0") (62 . 1) (370 . 25) (100 . "AcDbHatch") (10 0.0 0.0 0.0) (210 0.0 0.0 1.0) (2 . "SOLID") (70 . 1) (71 . 0) (91 . 1) (92 . 7) (72 . 0) (73 . 1) (93 . 4) (10 -1.3125 0.0 0.0) (10 -1.3125 1.14161 0.0) (10 -3.9375 1.14161 0.0) (10 -3.9375 0.0 0.0) (97 . 0) (75 . 1) (76 . 1) (47 . 0.00758987) (98 . 1) (10 -2.11272 0.567015 0.0) (450 . 0) (451 . 0) (460 . 0.0) (461 . 0.0) (452 . 0) (462 . 0.0) (453 . 2) (463 . 0.0) (63 . 5) (421 . 255) (463 . 1.0) (63 . 2) (421 . 16776960) (470 . "LINEAR"))
+        ((0 . "LWPOLYLINE") (100 . "AcDbEntity") (67 . 0) (8 . "0") (370 . 25) (100 . "AcDbPolyline") (90 . 4) (70 . 1) (43 . 0.0) (38 . 0.0) (39 . 0.0) (10 -3.9375 0.0) (10 -3.9375 1.14161) (10 -1.3125 1.14161) (10 -1.3125 0.0) (210 0.0 0.0 1.0))
+        ((0 . "HATCH") (100 . "AcDbEntity") (67 . 0) (8 . "0") (62 . 82) (370 . 25) (100 . "AcDbHatch") (10 0.0 0.0 0.0) (210 0.0 0.0 1.0) (2 . "SOLID") (70 . 1) (71 . 0) (91 . 1) (92 . 7) (72 . 0) (73 . 1) (93 . 4) (10 -1.3125 1.14161 0.0) (10 -1.3125 0.0 0.0) (10 1.3125 0.0 0.0) (10 1.3125 1.14161 0.0) (97 . 0) (75 . 1) (76 . 1) (47 . 0.0194181) (98 . 1) (10 0.0721171 0.624264 0.0) (450 . 0) (451 . 0) (460 . 0.0) (461 . 0.0) (452 . 0) (462 . 0.0) (453 . 2) (463 . 0.0) (63 . 5) (421 . 255) (463 . 1.0) (63 . 2) (421 . 16776960) (470 . "LINEAR"))
+        ((0 . "LWPOLYLINE") (100 . "AcDbEntity") (67 . 0) (8 . "0") (370 . 25) (100 . "AcDbPolyline") (90 . 4) (70 . 1) (43 . 0.0) (38 . 0.0) (39 . 0.0) (10 -1.3125 0.0) (10 -1.3125 1.14161) (10 1.3125 1.14161) (10 1.3125 0.0) (210 0.0 0.0 1.0))
+        ((0 . "LWPOLYLINE") (100 . "AcDbEntity") (67 . 0) (8 . "0") (370 . 25) (100 . "AcDbPolyline") (90 . 4) (70 . 1) (43 . 0.0) (38 . 0.0) (39 . 0.0) (10 1.3125 0.0) (10 1.3125 1.14161) (10 3.9375 1.14161) (10 3.9375 0.0) (210 0.0 0.0 1.0))
+        ((0 . "HATCH") (100 . "AcDbEntity") (67 . 0) (8 . "0") (62 . 1) (370 . 25) (100 . "AcDbHatch") (10 0.0 0.0 0.0) (210 0.0 0.0 1.0) (2 . "SOLID") (70 . 1) (71 . 0) (91 . 1) (92 . 7) (72 . 0) (73 . 1) (93 . 4) (10 -2.625 0.0 0.0) (10 -2.625 1.14161 0.0) (10 -5.25 1.14161 0.0) (10 -5.25 0.0 0.0) (97 . 0) (75 . 1) (76 . 1) (47 . 0.00758987) (98 . 1) (10 -3.42522 0.567015 0.0) (450 . 0) (451 . 0) (460 . 0.0) (461 . 0.0) (452 . 0) (462 . 0.0) (453 . 2) (463 . 0.0) (63 . 5) (421 . 255) (463 . 1.0) (63 . 2) (421 . 16776960) (470 . "LINEAR"))
+        ((0 . "LWPOLYLINE") (100 . "AcDbEntity") (67 . 0) (8 . "0") (370 . 25) (100 . "AcDbPolyline") (90 . 4) (70 . 1) (43 . 0.0) (38 . 0.0) (39 . 0.0) (10 -5.25 0.0) (10 -5.25 1.14161) (10 -2.625 1.14161) (10 -2.625 0.0) (210 0.0 0.0 1.0))
+        ((0 . "HATCH") (100 . "AcDbEntity") (67 . 0) (8 . "0") (62 . 82) (370 . 25) (100 . "AcDbHatch") (10 0.0 0.0 0.0) (210 0.0 0.0 1.0) (2 . "SOLID") (70 . 1) (71 . 0) (91 . 1) (92 . 7) (72 . 0) (73 . 1) (93 . 4) (10 2.625 1.14161 0.0) (10 2.625 0.0 0.0) (10 5.25 0.0 0.0) (10 5.25 1.14161 0.0) (97 . 0) (75 . 1) (76 . 1) (47 . 0.0194181) (98 . 1) (10 4.00962 0.624264 0.0) (450 . 0) (451 . 0) (460 . 0.0) (461 . 0.0) (452 . 0) (462 . 0.0) (453 . 2) (463 . 0.0) (63 . 5) (421 . 255) (463 . 1.0) (63 . 2) (421 . 16776960) (470 . "LINEAR"))
+        ((0 . "LWPOLYLINE") (100 . "AcDbEntity") (67 . 0) (8 . "0") (370 . 25) (100 . "AcDbPolyline") (90 . 4) (70 . 1) (43 . 0.0) (38 . 0.0) (39 . 0.0) (10 2.625 0.0) (10 2.625 1.14161) (10 5.25 1.14161) (10 5.25 0.0) (210 0.0 0.0 1.0))
+        ((0 . "HATCH") (100 . "AcDbEntity") (67 . 0) (8 . "0") (62 . 30) (420 . 16292126) (370 . 25) (100 . "AcDbHatch") (10 0.0 0.0 0.0) (210 0.0 0.0 1.0) (2 . "SOLID") (70 . 1) (71 . 0) (91 . 1) (92 . 7) (72 . 0) (73 . 1) (93 . 4) (10 2.625 0.0 0.0) (10 2.625 1.14161 0.0) (10 0.0 1.14161 0.0) (10 0.0 0.0 0.0) (97 . 0) (75 . 1) (76 . 1) (47 . 0.0486481) (98 . 1) (10 1.14837 0.774466 0.0) (450 . 0) (451 . 0) (460 . 0.0) (461 . 0.0) (452 . 0) (462 . 0.0) (453 . 2) (463 . 0.0) (63 . 5) (421 . 255) (463 . 1.0) (63 . 2) (421 . 16776960) (470 . "LINEAR"))
+        ((0 . "LWPOLYLINE") (100 . "AcDbEntity") (67 . 0) (8 . "0") (370 . 25) (100 . "AcDbPolyline") (90 . 4) (70 . 1) (43 . 0.0) (38 . 0.0) (39 . 0.0) (10 0.0 0.0) (10 0.0 1.14161) (10 2.625 1.14161) (10 2.625 0.0) (210 0.0 0.0 1.0))
+        ((0 . "HATCH") (100 . "AcDbEntity") (67 . 0) (8 . "0") (62 . 160) (370 . 25) (100 . "AcDbHatch") (10 0.0 0.0 0.0) (210 0.0 0.0 1.0) (2 . "SOLID") (70 . 1) (71 . 0) (91 . 1) (92 . 7) (72 . 0) (73 . 1) (93 . 4) (10 2.22045e-16 0.0 0.0) (10 -2.22045e-16 1.14161 0.0) (10 -2.625 1.14161 0.0) (10 -2.625 0.0 0.0) (97 . 0) (75 . 1) (76 . 1) (47 . 0.0321448) (98 . 1) (10 -1.38924 0.324684 0.0) (450 . 0) (451 . 0) (460 . 0.0) (461 . 0.0) (452 . 0) (462 . 0.0) (453 . 2) (463 . 0.0) (63 . 5) (421 . 255) (463 . 1.0) (63 . 2) (421 . 16776960) (470 . "LINEAR"))
+        ((0 . "LWPOLYLINE") (100 . "AcDbEntity") (67 . 0) (8 . "0") (370 . 25) (100 . "AcDbPolyline") (90 . 4) (70 . 1) (43 . 0.0) (38 . 0.0) (39 . 0.0) (10 -2.625 0.0) (10 -2.625 1.14161) (10 0.0 1.14161) (10 0.0 0.0) (210 0.0 0.0 1.0))
+      ))
+      (sx:defblock "SX_WD_SENSOR"
+        (mapcar '(lambda (e) (if (assoc 7 e) (subst (cons 7 sx:style) (assoc 7 e) e) e)) shapes) nil)))
+  (sx:defblock "SX_WD_X4"
+    (append
+      (list (bL -3.0 -1.3 3.0 -1.3) (bL 0 -1.3 0 -2.0))
+      (apply 'append (mapcar '(lambda (x)
+        (list (bC x 0 0.78) (bL (- x 0.64) -0.64 (+ x 0.64) 0.64))) '(-3.0 -1.0 1.0 3.0)))) nil))
+(defun sxwd:wire (x y a b col)
+  (entmake (list '(0 . "LINE") (cons 8 sx:L) (cons 62 col)
+                 (cons 10 (sx:pt x y)) (cons 11 (sx:pt a b)))))
+(defun sxwd:insert (name x y scale)
+  (entmake (list '(0 . "INSERT") (cons 8 sx:BL) (cons 2 name) (cons 10 (sx:pt x y))
+                 (cons 41 scale) (cons 42 scale) (cons 43 scale))))
+(defun sxwd:pin (x y)
+  (entmake (list '(0 . "CIRCLE") (cons 8 sx:L) (cons 10 (sx:pt x y)) '(40 . 1.0)))
+  (sx:line (- x 0.85) (+ y 0.85) (+ x 0.85) (- y 0.85) sx:L))
+(defun sxwd:drop (x n active / a p)
+  (sx:text-fit (- x 1.0) 149.7 2.5 (itoa n) sx:T 5.0)
+  (sx:line x 148.8 x 143.0 sx:L)
+  (sxwd:pin x 142.0)
+  (sx:text-fit (+ x 1.6) 140.9 2.0 "IN" sx:T 4.0)
+  (if active
+    (progn
+      (sxwd:wire x 141.0 x 139.0 30)
+      (sxwd:wire x 139.0 (+ x 1.0) 137.5 30)
+      (foreach p '((-3.0 136.5 1) (-1.0 134.5 5) (1.0 137.5 30) (3.0 132.5 3))
+        (setq a (+ x (car p)))
+        (sxwd:wire a (cadr p) a 130.0 (caddr p)))
+      (sxwd:insert "SX_WD_X4" x 129.22 1.0)
+      (sx:line x 127.22 x 73.1 sx:L)
+      (sxwd:insert "SX_WD_SENSOR" x 73.1 (/ 2.0 3.0)))))
+;;; cells = ((x channel wired) ...), one segment per sheet.
+(defun sxwd:segment (cells id cap before after / x a b left right rail y col c)
+  (sxwd:blocks)
+  (setq x (caar cells) a (- x 6.0) b (+ (car (last cells)) 7.5)
+        left (- x 9.0) right (+ b 1.0))
+  (sx:line a 146 b 146 sx:L)
+  (sx:line a 156 b 156 sx:L)
+  (if before (sx:breakv a 147.5 154.5 sx:L) (sx:line a 146 a 156 sx:L))
+  (if after (sx:breakv b 147.5 154.5 sx:L) (sx:line b 146 b 156 sx:L))
+  (sx:text-fit (+ a 3.2) 153.15 2.5 (strcat "M/S" (itoa cap) ".1  " id) sx:T (min 35.0 (- b a 3.8)))
+  (sx:line left sx:vKNX right sx:vKNX sx:KNX)
+  (sx:line (- x 4.5) sx:vKNX (- x 4.5) 153.8 sx:KNX)
+  (entmake (list '(0 . "CIRCLE") (cons 8 sx:KNX) (cons 10 (sx:pt (- x 4.5) 153.0)) '(40 . 0.8)))
+  (sx:text-fit (- x 3) 157 2.5 "KNX" sx:KNX 8.0)
+  (if (and (= cap 48) (not before))
+    (progn
+      (sx:line (+ x 6) 156 (+ x 6) 164 sx:L)
+      (sxwd:pin (+ x 6) 165)
+      (if (cdr cells)
+        (sx:text-fit (+ x 8) 164 2.5 "20-30 V DC" sx:T 15.0)
+        (sx:textr (+ x 7) 166.7 2.5 "20-30 V DC" sx:T 90))))
+  (if (not before)
+    (progn
+      (sx:line x 162.94 (+ left 0.75) 162.94 sx:L)
+      ;; Переход однолинейного вывода в пару проводников.
+      (sx:rect (- left 0.35) 162.0 (+ left 1.85) 162.94 sx:L)
+      (sxwd:wire left 162.0 left 136.5 1)
+      (sxwd:wire (+ left 1.5) 162.0 (+ left 1.5) 134.5 5)
+      (sx:text-fit (+ x 2.0) 137.6 2.0 "12V" sx:T 4.8)
+      (sxwd:wire (- x 4.5) 146 (- x 4.5) 132.5 3)
+      (sx:text-fit (+ a 0.6) 146.6 1.8 "COM" sx:T 4.4)))
+  (foreach rail '((136.5 1 0.0) (134.5 5 1.5) (132.5 3 4.5))
+    (setq y (car rail) col (cadr rail))
+    (sxwd:wire (if before left (+ left (caddr rail))) y right y col)
+    (if after
+      (progn (sxwd:wire (- right 1.4) (+ y 0.7) right y col)
+             (sxwd:wire (- right 1.4) (- y 0.7) right y col))))
+  (foreach c cells (apply 'sxwd:drop c)))
+(defun sxwd:draw (groups / item q ds d cells key before sx:gHasCh sx:qflow sxwd:feeding)
+  (foreach item groups
+    (setq ds (cdr item) q (car ds) sx:gHasCh T before nil sxwd:feeding T)
+    (if (and (sx:wantG (sx:i q)) (not (member (strcat "G|" (itoa (sx:i q))) sx:keep-keys)))
+      (sx:ttry (strcat "G|" (itoa (sx:i q)))
+        (function (lambda () (sx:draw-qf q (sx:u q) nil nil))) "WD PS"))
+    (while ds
+      (setq key (sx:modkey (car ds)) cells nil)
+      (while (and ds (= key (sx:modkey (car ds))))
+        (setq d (car ds) ds (cdr ds)
+              cells (cons (list (sx:u d) (fix (sxwd:channel d)) (sxwd:active d)) cells)))
+      (if (sx:wantM key)
+        (sx:ttry (strcat "M|" key)
+          (function (lambda () (sxwd:segment (reverse cells) (car item) (sxwd:cap q) before ds))) "WD HDL"))
+      (setq before T))))
+
+;;; Ручная вставка под существующий автомат. Точка привязки — вход штатного БП.
+(defun sxwd:manual (cap id n spare ps / i cells)
+  (sx:make-ps nil)
+  (sx:red (sx:insv "SX_PSB" 0.0 176.69 1.0 0.0 ps sx:BL))
+  (setq i 0)
+  (repeat n
+    (setq cells (cons (list (* i *sx-step*) (1+ i) (not (member (1+ i) spare))) cells)
+          i (1+ i)))
+  (sxwd:segment (reverse cells) id cap nil nil))
+(defun c:SXLEAK (/ *error* sx:doc sx:ms sx:style sx:P0 sx:R sx:D sx:ang sx:L sx:T sx:KNX sx:BL
+                   cap id n spare k p pos watts undo)
+  (defun *error* (msg)
+    (if undo (vla-endundomark sx:doc))
+    (princ msg) (princ))
+  (initget "24 48")
+  (setq cap (if (= (getkword (sx:ru '(72 68 76 32 91 50 52 47 52 56 93 32 60 50 52 62 32))) "48") 48 24)
+        id (getstring T (sx:ru '(10 1054 1073 1086 1079 1085 1072 1095 1077 1085 1080 1077 32 1084 1086 1076 1091 1083 1103 32 60 73 78 46 49 62 32))))
+  (if (= id "") (setq id "IN.1"))
+  (while (or (not n) (> n cap))
+    (initget 6)
+    (setq n (cond ((getint (strcat (sx:ru '(10 1055 1086 1082 1072 1079 1072 1090 1100 32 1082 1072 1085 1072 1083 1099 32 1089 32 49 32 1087 1086 32 60)) (itoa cap) "> "))) (cap))))
+  (initget 6)
+  (while (setq k (getint (sx:ru '(10 1053 1086 1084 1077 1088 32 1088 1077 1079 1077 1088 1074 1085 1086 1075 1086 32 1082 1072 1085 1072 1083 1072 44 32 69 110 116 101 114 32 1076 1083 1103 32 1079 1072 1074 1077 1088 1096 1077 1085 1080 1103 32))))
+    (if (<= k n) (setq spare (cons k spare)) (princ (sx:ru '(10 1050 1072 1085 1072 1083 32 1079 1072 32 1087 1088 1077 1076 1077 1083 1072 1084 1080 32 1091 1079 1083 1072 46))))
+    (initget 6))
+  (setq pos (getstring (sx:ru '(10 1055 1086 1079 1080 1094 1080 1103 32 1041 1055 32 60 80 83 46 49 62 32))))
+  (if (= pos "") (setq pos "PS.1"))
+  (initget 6)
+  (setq watts (cond ((getreal (sx:ru '(10 1052 1086 1097 1085 1086 1089 1090 1100 32 1041 1055 44 32 1042 1090 32 60 54 48 62 32)))) (60)))
+  (if (setq p (getpoint (sx:ru '(10 1042 1077 1088 1093 1085 1080 1081 32 1074 1099 1074 1086 1076 32 1041 1055 32 49 50 32 1042 32 1087 1086 1076 32 1072 1074 1090 1086 1084 1072 1090 1086 1084 32))))
+    (progn
+      (setq sx:doc (vla-get-activedocument (vlax-get-acad-object))
+            sx:ms (vla-get-modelspace sx:doc)
+            sx:P0 (mapcar '- (trans p 1 0) '(0.0 176.69 0.0))
+            sx:R '(1.0 0.0) sx:D '(0.0 1.0) sx:ang 0.0)
+      (vla-startundomark sx:doc)
+      (setq undo T sx:style (sx:ensure-style))
+      (setq sx:L (sx:layer "WD_LINES" 7 nil) sx:T (sx:layer "WD_TEXT" 7 nil)
+            sx:KNX (sx:layer "WD_KNX" 1 nil) sx:BL (sx:layer "WD_BLOCKS" 7 nil))
+      (sxwd:manual cap id n spare (list pos (strcat (sx:s watts) " W") "12 V DC"))
+      (vla-endundomark sx:doc)
+      (setq undo nil)))
+  (princ))
+
 (defun sx:make-blocks (force / hp)
   (setq hp (/ pi 2.0))
   ;; канал модуля — геометрия канала из вашего блока «24-1»; вставка в низ провода OUT
@@ -1036,10 +1245,7 @@
   (sx:defblock "SX_PSU" (sx:conv-ents nil) force)
   ;; v3.28: блок питания — геометрия вашего блока «БП» (два круга r 2.5, выводы 2.5), вставка сверху, высота 13.75.
   ;; Три строки подписи — атрибуты (POS «PS1», W «150 W», V «24 V»), выравнивание вправо. Линии — ПоБлоку (sx:red).
-  (sx:defblock "SX_PSB" (list (bLc 0.0 0.0 0.0 -2.5 0) (bCc 0.0 -5.0 2.5 0) (bCc 0.0 -8.75 2.5 0)
-                              (bLc 0.0 -11.25 0.0 -13.75 0)
-                              (bAtt "POS" -3.4 -5.48 2.5 "R" 0.0 nil) (bAtt "W" -3.4 -9.14 2.5 "R" 0.0 nil)
-                              (bAtt "V" -3.4 -12.91 2.5 "R" 0.0 nil)) force)
+  (sx:make-ps force)
   (sx:defblock "SX_PSB104" (list (bLc -2.97 0 2.98 0 0) (bLc -2.97 0 -2.97 -13.75 0)
                               (bLc 2.98 0 2.98 -13.75 0) (bLc -2.97 -13.75 2.98 -13.75 0)
                               (bLc 0.0 0.0 0.0 -2.5 0) (bCc 0.0 -5.0 2.5 0) (bCc 0.0 -8.75 2.5 0)
@@ -1940,7 +2146,7 @@
     (if (and (member (sx:modkey d) ml) (not (member (sx:i d) pl))) (setq pl (cons (sx:i d) pl))))
   ;; Общая магистраль и отводы хранятся под разными R|i. Захватываем продолжение на другом листе.
   (foreach d draw
-    (if (and (member (sx:i d) pl) (sx:heat d))
+    (if (and (member (sx:i d) pl) (or (sx:heat d) (sxwd:member d)))
       (setq hot (cons (sx:s (sx:c d sx:cMod)) hot))))
   (if hot
     (foreach d draw
@@ -2258,6 +2464,8 @@
               ((= kk 1) (setq nm (list "" (sx:ru '(1056 1077 1083 1077 32 1040 1055 1057)) "") ln (sx:ru '(1056 1077 1083 1077))))
               (t (setq nm (list (sx:ru '(1050 1086 1085 1090 1072 1082 1090 1086 1088)) (sx:s (sx:c kn sx:cKMmod)) "")
                        ln (sx:kma-name kn) cur (sx:num (/ (sx:n (sx:c kn sx:cKMcur)) 1.1)))))))
+    (if (and (sxwd:member d) (sx:has d sx:cCh) (= ln ""))
+      (setq ln (sx:ru '(1056 1077 1079 1077 1088 1074))))
     (if (setq title (sxpr:caption (sx:i d)))
       (setq ln (car title) nm (list "" (cadr title) "")))
     (sx:ins "SX_TCOL" (sx:u d) 0.0
@@ -3845,7 +4053,7 @@
     (foreach dv (sx:dev-list d)
       (setq spec (sx:dev-spec (car dv)))
       (if (not (member (nth 1 spec) res)) (setq res (append res (list (nth 1 spec))))))
-    (if (and (sx:is1 d sx:cHasLine) (not (sx:input-p d)))
+    (if (and (sx:is1 d sx:cHasLine) (not (sx:input-p d)) (not (sxwd:member d)))
       (progn
         (setq sym (sx:s (sx:c d sx:cSym)))
         (if (= sym "") (setq sym "BOX"))
@@ -4514,7 +4722,7 @@
 ;;; entmake and ModelSpace.InsertBlock must share the same owner.
 (defun sx:restore-layout (tab)
   (if (and tab (/= tab (getvar "CTAB"))) (setvar "CTAB" tab)))
-(defun sx:main (upd / sx:ld-104 sx:ld-sources sx:coils sx:mk-order sx:kept-cols sx:ld-ps sx:ld-heads sx:ld-pages sx:ld-da sx:ref-profile sx:keep-keys sx:return-tab *error* sx:clear-panel sx:node-errors sx:node-groups sx:depth xnodes xaux sx:aux oldstate state changes
+(defun sx:main (upd / sxwd:groups sx:ld-104 sx:ld-sources sx:coils sx:mk-order sx:kept-cols sx:ld-ps sx:ld-heads sx:ld-pages sx:ld-da sx:ref-profile sx:keep-keys sx:return-tab *error* sx:clear-panel sx:node-errors sx:node-groups sx:depth xnodes xaux sx:aux oldstate state changes
                   xproject xknx sxk:item sxpr:details sxpr:modules
                   sx:saved-sheet undo-open preview sx:breaks sx:auto data recs panel pos i row draw oldcmd maxi sym probs xrow ridx pick dkeys ndel oldanno sx:retained)
   (defun *error* (msg)
@@ -4640,6 +4848,7 @@
   (if (> sx:depth 2)
     (sx:announce (sx:ru '(1055 1083 1086 1090 1085 1099 1081 32 1082 1072 1089 1082 1072 1076 46 32 1055 1088 1086 1074 1077 1088 1100 1090 1077 32 1087 1086 1076 1087 1080 1089 1080 32 1074 1083 1086 1078 1077 1085 1085 1099 1093 32 1091 1079 1083 1086 1074 32 1087 1077 1088 1077 1076 32 1087 1077 1095 1072 1090 1100 1102 46))))
   (setq draw (vl-remove-if-not '(lambda (d) (sx:is1 d sx:cDraw)) recs))
+  (setq sxwd:groups (sxwd:index draw))
   (sxpr:check draw)
   (sx:node-check-order draw)
   (sx:coil-check draw)
@@ -4731,6 +4940,11 @@
   (sx:stg "table")   (sx:try (function (lambda () (sx:draw-table recs))) "table")
   (if (or (not sx:part) sx:onlyS)
     (progn (sx:stg "sheets") (sx:try (function (lambda () (sx:draw-sheets draw panel))) "sheets")))
+  (if sxwd:groups
+    (progn
+      (sx:stg "WD")
+      (sx:try (function (lambda () (sxwd:draw sxwd:groups))) "WD")
+      (setq draw (vl-remove-if 'sxwd:member draw))))
   (sx:stg "groups")  (sx:try (function (lambda () (sx:draw-groups draw))) "groups")
   (sx:stg "modules") (sx:try (function (lambda () (sx:draw-modules draw))) "modules")
   (sx:stg "rows")    (sx:try (function (lambda () (sx:draw-rows draw))) "rows")
@@ -4769,5 +4983,5 @@
   (sx:logdump)
   (if sx:batch (not sx:errs) (princ)))))
 
-(princ (strcat "\n[SX_Schema " sx:ver "] SXDRAW / SXUPDATE / SXUPDSEL / SXUPDSHEET / SXPREVIEW / SXCHANGES / SXPAGINATE / SXKNX / SXCLEAR"))
+(princ (strcat "\n[SX_Schema " sx:ver "] SXDRAW / SXUPDATE / SXUPDSEL / SXUPDSHEET / SXPREVIEW / SXCHANGES / SXPAGINATE / SXKNX / SXLEAK / SXCLEAR"))
 (princ)
