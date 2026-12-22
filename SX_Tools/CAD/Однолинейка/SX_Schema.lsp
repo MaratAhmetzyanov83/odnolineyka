@@ -1,5 +1,5 @@
 ﻿;;; ============================================================================
-;;;  SX_Schema.lsp  v3.37 —  однолинейная схема из Excel на ВАШИХ блоках
+;;;  SX_Schema.lsp  v3.38 —  однолинейная схема из Excel на ВАШИХ блоках
 ;;;
 ;;;  Команды:
 ;;;    SXDRAW    — окно: файл Excel, лист «Однолинейка», щит, точка вставки,
@@ -35,7 +35,7 @@
 ;;; ============================================================================
 
 (vl-load-com)
-(setq sx:ver "v3.37")
+(setq sx:ver "v3.38")
 
 
 ;;; ---------------------------------------------------------------- настройки
@@ -1045,8 +1045,15 @@
                               (bAtt "V" -3.4 -12.91 2.5 "R" 0.0 nil)) force)
   (sx:defblock "SX_PSK" (append (sx:conv-ents nil) (list (bT 5.6 -6.9 2.0 "KNX" nil 0.0))) force)
   (sx:defblock "SX_DIM4" (sx:conv-ents T) force)
-  (sx:defblock "SX_MKX" (append (list (bL 0.0 0.0 0.0 -3.0) (bL 0.0 -12.3 0.0 -15.3)) (bR -2.0 -12.3 2.0 -3.0)
-                                (list (bL -2.0 -12.3 2.0 -3.0) (bAtt "N" 3.0 -8.8 2.5 "L" 0.0 nil))) force)
+  ;; Резерв по геометрии MK-5-1 из ЩБП11 (5F0B1–5F0BB). Старые SX_MKX не меняем.
+  (sx:defblock "SX_MK51" (append
+    (list (bL 0 -14.22047 0 -10.39639) (bL 0 -10.39639 3.68915 -4.00660)
+          (bL 0 -4.39639 0 -0.5) (bC 0 0 0.5) (bC 0 -14.72047 0.5)
+          (bL -0.53033 -0.53033 0.53033 0.53033) (bL -0.53033 -15.2508 0.53033 -14.19014)
+          (bL 0 0 6.72166 0) (bL 6.72166 0 6.72166 -4.58424)
+          (bL 6.72166 -10.13623 6.72166 -14.72047) (bL 6.72166 -14.72047 0 -14.72047))
+    (bR 5.80266 -10.13623 7.64066 -4.58424)
+    (list (bAtt "N" 8.39071 -7.55379 2.5 "L" 0.0 nil))) force)
   (sx:defblock "SX_KM" (list (bL 0.0 0.0 0.0 -1.5) (bL 0.0 -8.5 0.0 -10.0) (bL 0.0 -8.5 -3.0 -2.0)
                              (bA 0.0 -1.5 0.8 pi (* 2 pi)) (bAtt "N" -9.0 -6.0 2.5 "L" 0.0 nil)) force)
   (sx:defblock "SX_DEV" (append (list (bL 0.0 0.0 0.0 -1.0) (bL 0.0 -9.0 0.0 -10.0)) (bR -3.0 -9.0 3.0 -1.0)
@@ -2241,6 +2248,31 @@
 
 ;;; аппарат(ы) после автомата. side = T: БП/трансформатор сбоку справа (как QF46 в DWG),
 ;;; иначе — друг под другом под автоматом.
+(defun sx:mk-number (row)
+  (sx:gost (strcat (sx:ru '(8470)) (itoa (cdr (assoc (sx:i row) sx:mk-order))))))
+;;; Вертикальные надписи по центру между выводами. Учитываем угол листа.
+(defun sx:mk-label (x y txt / pt box len)
+  (setq pt (sx:pt x y)
+        box (textbox (list '(0 . "TEXT") (cons 1 txt) '(40 . 2.5) (cons 7 sx:style)))
+        len (if box (- (caadr box) (caar box)) (* 2.0 (strlen txt))))
+  (list (cons 1 txt) (cons 7 sx:style) '(40 . 2.5) (cons 41 (min 1.0 (/ 8.7 (max len 0.1))))
+        (cons 50 (+ sx:ang (/ pi 2.0))) (cons 10 pt) (cons 11 pt) '(72 . 1)))
+(defun sx:mk-labels (ins x top num / mid a ed pair)
+  (setq mid (- top 4.5))
+  (if (and (= 1 (cdr (assoc 66 (entget ins)))) (setq a (entnext ins))
+           (= "ATTRIB" (cdr (assoc 0 (setq ed (entget a))))))
+    (progn
+      (foreach pair (cons '(74 . 2) (sx:mk-label (+ x 9.8) mid num))
+        (if (assoc (car pair) ed)
+          (setq ed (subst pair (assoc (car pair) ed) ed))
+          (setq ed (append ed (list pair)))))
+      (entmod ed) (entupd ins))
+    (entmake (append (list '(0 . "TEXT") (cons 8 sx:T) '(73 . 2)) (sx:mk-label (+ x 9.8) mid num))))
+  (entmake (append (list '(0 . "TEXT") (cons 8 sx:T) '(73 . 2))
+                   (sx:mk-label (+ x 6.5) mid (strcat (sx:ru '(1052 1050)) "-5-1")))))
+(defun sx:mk-finish (ob x top num)
+  (sx:mk-labels (vlax-vla-object->ename ob) x top num))
+
 (defun sx:dev-ins (dv spec x top / blk toks w v n ob pa)
   (setq blk (nth 1 spec) toks (sx:split (cadr dv)))
   (cond
@@ -2255,15 +2287,16 @@
     ((= (car dv) "PK")
      (setq sx:pcount (1+ sx:pcount) n (list (strcat "PS" (itoa sx:pcount)) (cadr dv))))
     ((= (car dv) "MK")
-     (setq n (list (strcat (sx:ru '(1052 1050)) "-" (itoa (cdr (assoc (sx:i q) sx:mk-order)))))))
+     (setq n (list (sx:mk-number q))))
     ((= (car dv) "DIM")
      (setq sx:dcount (1+ sx:dcount) n (list (strcat "A" (itoa sx:dcount)) (cadr dv))))
     (t (setq n (list (cadr dv)))))
   (if (not (sx:blk-p blk))
-    (setq blk (cdr (assoc blk (list (cons sx:bT "SX_T") (cons sx:bPS "SX_PS") (cons sx:bMK "SX_MKX")
+    (setq blk (cdr (assoc blk (list (cons sx:bT "SX_T") (cons sx:bPS "SX_PS") (cons sx:bMK "SX_MK51")
                                     (cons "SX_KM" "SX_KM") (cons "SX_DEV" "SX_DEV"))))))
   (if (and (= blk "SX_PSB") (sx:ld-source-p q)) (setq blk "SX_PSB104"))
-  (setq ob (sx:insv blk x (if (nth 3 spec) top (- top (nth 4 spec))) (if (= blk "SX_MKX") 0.6111 (nth 2 spec)) 0.0 n sx:BL))
+  (setq ob (sx:insv blk x (if (nth 3 spec) top (- top (nth 4 spec))) (nth 2 spec) 0.0 n sx:BL))
+  (if (= (car dv) "MK") (sx:mk-finish ob x top (car n)))
   (if (and (member blk '("SX_PSB" "SX_PSB104")) (or (sx:ld-ps-p q) (sx:ld-inline-p q)) (= 0 (rem (sx:slot (sx:i q)) *sx-sheet*)))
     (foreach pa (vlax-invoke ob 'GetAttributes)
       (if (= blk "SX_PSB104") (sx:attfit pa 8.4))
