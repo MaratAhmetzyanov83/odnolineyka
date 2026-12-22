@@ -1,5 +1,5 @@
 ﻿;;; ============================================================================
-;;;  SX_Schema.lsp  v3.35 —  однолинейная схема из Excel на ВАШИХ блоках
+;;;  SX_Schema.lsp  v3.36 —  однолинейная схема из Excel на ВАШИХ блоках
 ;;;
 ;;;  Команды:
 ;;;    SXDRAW    — окно: файл Excel, лист «Однолинейка», щит, точка вставки,
@@ -35,7 +35,7 @@
 ;;; ============================================================================
 
 (vl-load-com)
-(setq sx:ver "v3.35")
+(setq sx:ver "v3.36")
 
 
 ;;; ---------------------------------------------------------------- настройки
@@ -769,8 +769,8 @@
   (and (sx:has d sx:cMod) (sx:c d sx:cCh)
        (or (sx:ld-104-model d) (wcmatch (strcase (sx:clean (sx:c d sx:cModel))) "SMART-DALI2-301*"))))
 (defun sx:ld-sheet (d) (sx:sheet (sx:i d)))
-(defun sx:ld-index (draw / r groups found key ds item runs eligible members q)
-  (setq sx:ld-104 nil sx:ld-ps nil sx:ld-heads nil sx:ld-pages nil sx:ld-da nil)
+(defun sx:ld-index (draw / r groups found key ds item runs eligible singles members q)
+  (setq sx:ld-104 nil sx:ld-sources nil sx:ld-ps nil sx:ld-heads nil sx:ld-pages nil sx:ld-da nil)
   (foreach r draw
     (if (sx:da-ref r) (setq sx:ld-da (cons (sx:da-ref r) (vl-remove (sx:da-ref r) sx:ld-da))))
     (if (and (sx:ld-p r) (/= (sx:s (sx:c r sx:cChT)) "="))
@@ -784,25 +784,31 @@
     (foreach ds runs
       (setq sx:ld-heads (cons (sx:i (car ds)) sx:ld-heads))
       ;; Сначала проверяем каждый корпус, затем всю группу питания.
-      (if (and (null (cdr runs)) (sx:ld-104-run ds draw))
-        (setq eligible (append (mapcar 'sx:i ds) eligible)))))
+      (if (null (cdr runs))
+        (cond ((sx:ld-104-run ds draw)
+               (setq eligible (append (mapcar 'sx:i ds) eligible)))
+              ((and (null (cdr ds)) (sx:ld-301-single (car ds) draw))
+               (setq singles (cons (sx:i (car ds)) singles)))))))
   (foreach q draw
-    (if (and (member (sx:i q) eligible) (sx:ld-inline-p q))
+    (if (and (sx:ld-inline-p q) (or (member (sx:i q) eligible) (member (sx:i q) singles)))
       (progn
         (setq members (vl-remove-if-not
           '(lambda (r) (and (equal (sx:c q sx:cQFown) (sx:c r sx:cGrp))
                            (sx:c r sx:cCh) (/= "=" (sx:s (sx:c r sx:cChT))))) draw))
-        ;; Не смешиваем разные способы подключения на одной линии питания.
-        (if (and (member q members)
+        ;; Общий БП допускает отдельный 301. Его корпус и выход остаются штатными.
+        (if (and (member q members) (vl-some '(lambda (r) (member (sx:i r) eligible)) members)
                  (vl-every '(lambda (r)
-                   (and (member (sx:i r) eligible) (= (sx:ld-sheet q) (sx:ld-sheet r))
+                   (and (or (member (sx:i r) eligible) (member (sx:i r) singles))
+                        (= (sx:ld-sheet q) (sx:ld-sheet r))
                         (>= (sx:u r) (sx:u q))
                         (or (= (sx:i r) (sx:i q))
                             (and (not (sx:has r sx:cQFown))
                                  (not (sx:has r sx:cDevC1))
                                  (not (sx:has r (1+ sx:cDevC1)))
                                  (not (sx:has r (+ sx:cDevC1 2))))))) members))
-          (setq sx:ld-104 (append (mapcar 'sx:i members) sx:ld-104))))))
+          (setq sx:ld-sources (cons (sx:i q) sx:ld-sources)
+                sx:ld-104 (append (vl-remove-if-not '(lambda (i) (member i eligible))
+                                   (mapcar 'sx:i members)) sx:ld-104))))))
   (foreach r draw
     (if (and (sx:has r sx:cQFown) (not (sx:is1 r sx:cXT)) (not (sx:c r sx:cCh))
              (= "MK" (sx:s (sx:c r sx:cDevC1))) (= "PS" (sx:s (sx:c r (1+ sx:cDevC1))))
@@ -818,6 +824,15 @@
        (= "MK" (sx:s (sx:c d sx:cDevC1)))
        (= "PS" (sx:s (sx:c d (1+ sx:cDevC1))))
        (not (sx:has d (+ sx:cDevC1 2))) (member (sx:i d) sx:ld-heads)))
+(defun sx:ld-301-single (d draw)
+  (and (wcmatch (strcase (sx:clean (sx:c d sx:cModel))) "SMART-DALI2-301*")
+       (sx:is1 d sx:cXT) (= 1 (sx:n (sx:c d sx:cCh)))
+       (not (vl-some '(lambda (r)
+         (and (/= (sx:i r) (sx:i d)) (sx:c r sx:cCh)
+              (/= "=" (sx:s (sx:c r sx:cChT)))
+              (= (sx:ld-sheet r) (sx:ld-sheet d))
+              (equal (sx:c r sx:cMod) (sx:c d sx:cMod)))) draw))))
+(defun sx:ld-source-p (q) (member (sx:i q) sx:ld-sources))
 (defun sx:ld-104-p (d) (member (sx:i d) sx:ld-104))
 (defun sx:ld-104-run (ds draw / head ch prev ok row)
   (setq head (car ds) prev 0 ok T)
@@ -835,8 +850,11 @@
          (equal (sx:c head sx:cMod) (sx:c r sx:cMod)))) draw))))
 
 ;;; Один выход БП. Подъём справа от БП, общая линия выше флажков DALI.
-(defun sx:ld-104-feed (u top heads / input tap riser bus end x)
-  (setq input (+ sx:vXTtop 23.89) end (apply 'max heads))
+(defun sx:ld-input (d) (if (sx:ld-104-p d) (+ sx:vXTtop 23.89) 149.75))
+(defun sx:ld-104-feed (q top rows / u heads input tap riser bus end x d)
+  (setq u (sx:u q) input (sx:ld-input q)
+        heads (vl-remove-if-not '(lambda (r) (member (sx:i r) sx:ld-heads)) rows)
+        end (apply 'max (mapcar 'sx:u heads)))
   (sx:line u top u input sx:L)
   (if (> end u)
     (progn
@@ -845,11 +863,12 @@
       (sx:line u tap riser tap sx:L)
       (sx:line riser tap riser bus sx:L)
       (sx:line riser bus end bus sx:L)
-      (foreach x heads
+      (foreach d heads
+        (setq x (sx:u d))
         (if (> x u)
           (progn
             (if (< x end) (sx:dot x bus sx:L))
-            (sx:line x bus x input sx:L)))))))
+            (sx:line x bus x (sx:ld-input d) sx:L)))))))
 
 ;;; Геометрия FB764–FB779 из 02.9 ЩБП11. Начало блока на входе питания.
 (defun sx:ld-104-block (force / ents x k label box factor)
@@ -935,11 +954,13 @@
     (if (= x end) (sx:line (- x 1.25) bus x (- bus 1.25) sx:L)
       (progn (sx:dot x bus sx:L) (sx:line x bus x (- bus 1.25) sx:L)))
     (sx:line x (- bus 1.25) x 149.75 sx:L)))
-(defun sx:ld-module (ds left right / d u model mod driver attr x lastx r)
+(defun sx:ld-driver-insert (u mod / driver attr)
+  (setq driver (sx:insv sx:bDaliDriver u 136.0 1.0 0.0 (list (substr mod 2)) sx:BL))
+  (foreach attr (vlax-invoke driver 'GetAttributes) (sx:attfit attr 2.02) (vla-move attr (vlax-3d-point '(0.0 0.0 0.0)) (vlax-3d-point '(-0.2 0.0 0.0)))))
+(defun sx:ld-module (ds left right / d u model mod x lastx r)
   (setq d (car ds) u (sx:u d) model (sx:s (sx:c d sx:cModel)) mod (sx:s (sx:c d sx:cMod))
         lastx (apply 'max (mapcar 'sx:u ds)))
-  (setq driver (sx:insv sx:bDaliDriver u 136.0 1.0 0.0 (list (substr mod 2)) sx:BL))
-  (foreach attr (vlax-invoke driver 'GetAttributes) (sx:attfit attr 2.02) (vla-move attr (vlax-3d-point '(0.0 0.0 0.0)) (vlax-3d-point '(-0.2 0.0 0.0))))
+  (sx:ld-driver-insert u mod)
   (sx:text-fit (+ u 3.2) 146.0 2.2 model sx:T 22.0)
   (sx:text (+ u 3.2) 142.6 2.1 "+/-" sx:T)
   (if (> lastx u) (sx:line u 136.0 (- lastx 1.4) 136.0 sx:L))
@@ -2241,7 +2262,7 @@
   (if (not (sx:blk-p blk))
     (setq blk (cdr (assoc blk (list (cons sx:bT "SX_T") (cons sx:bPS "SX_PS") (cons sx:bMK "SX_MKX")
                                     (cons "SX_KM" "SX_KM") (cons "SX_DEV" "SX_DEV"))))))
-  (if (and (= blk "SX_PSB") (sx:ld-104-p q)) (setq blk "SX_PSB104"))
+  (if (and (= blk "SX_PSB") (sx:ld-source-p q)) (setq blk "SX_PSB104"))
   (setq ob (sx:insv blk x (if (nth 3 spec) top (- top (nth 4 spec))) (if (= blk "SX_MKX") 0.6111 (nth 2 spec)) 0.0 n sx:BL))
   (if (and (member blk '("SX_PSB" "SX_PSB104")) (or (sx:ld-ps-p q) (sx:ld-inline-p q)) (= 0 (rem (sx:slot (sx:i q)) *sx-sheet*)))
     (foreach pa (vlax-invoke ob 'GetAttributes)
@@ -2303,7 +2324,7 @@
     ;; аппараты под автоматом: автомат на своём уровне, аппараты — в свободное место до клеммы;
     ;; поднять автомат только на то, что не поместилось (у групп с модулем места нет — как раньше)
     (setq side nil vIns (cond
-      ((sx:ld-104-p q) (+ sx:vXTtop 28.09 H sx:vQFlen))
+      ((sx:ld-source-p q) (+ sx:vXTtop 28.09 H sx:vQFlen))
       ((or (sx:ld-ps-p q) (sx:ld-inline-p q)) (+ sx:vQFins 14.5))
       (sx:gHasCh (+ sx:vQFins H)) (t (+ sx:vQFins (max 0.0 (- H sx:devRoom)))))))
   ;; автомат: точка подключения блока — ровно на шину
@@ -2717,8 +2738,8 @@
               busN (sx:bus-n q)
               devs (sx:dev-list q))
         ;; БП/трансформатор сбоку, если соседний справа столбец (на том же листе) без автомата
-        (setq lowv (or (sx:ld-104-p q) (and devs (not (vl-some '(lambda (dv) (not (member (car dv) '("T" "PS" "PK")))) devs)))))
-        (setq side (and lowv (not (sx:ld-104-p q)) (not (sx:aux-for q))
+        (setq lowv (or (sx:ld-source-p q) (and devs (not (vl-some '(lambda (dv) (not (member (car dv) '("T" "PS" "PK")))) devs)))))
+        (setq side (and lowv (not (sx:ld-source-p q)) (not (sx:aux-for q))
                         (not (sxpr:at (1+ (sx:i q))))
                         (= (sx:sheet (1+ (sx:i q))) (sx:sheet (sx:i q)))
                         (not (vl-some '(lambda (d) (and (= (sx:i d) (1+ (sx:i q))) (sx:has d sx:cQFown))) draw))))
@@ -2740,7 +2761,7 @@
         (if (sx:kma-p q) (sx:draw-kma q))
         ;; входы каналов: перемычки IN-IN с фасками
         (if chU (cond
-          ((sx:ld-104-p q) (sx:ld-104-feed u (sx:qf-low u) chU))
+          ((sx:ld-source-p q) (sx:ld-104-feed q (sx:qf-low u) chF))
           ((sx:ld-inline-p q) (sx:ld-inline-feed u (sx:qf-low u) chU))
           ((sx:ld-ps-p q) (sx:ld-supply u (sx:qf-low u) chU))
           (t (sx:chain (cons u chU) sx:vIN0 sx:L))))
@@ -4210,7 +4231,7 @@
 ;;; entmake and ModelSpace.InsertBlock must share the same owner.
 (defun sx:restore-layout (tab)
   (if (and tab (/= tab (getvar "CTAB"))) (setvar "CTAB" tab)))
-(defun sx:main (upd / sx:ld-104 sx:coils sx:mk-order sx:kept-cols sx:ld-ps sx:ld-heads sx:ld-pages sx:ld-da sx:ref-profile sx:keep-keys sx:return-tab *error* sx:clear-panel sx:node-errors sx:node-groups sx:depth xnodes xaux sx:aux oldstate state changes
+(defun sx:main (upd / sx:ld-104 sx:ld-sources sx:coils sx:mk-order sx:kept-cols sx:ld-ps sx:ld-heads sx:ld-pages sx:ld-da sx:ref-profile sx:keep-keys sx:return-tab *error* sx:clear-panel sx:node-errors sx:node-groups sx:depth xnodes xaux sx:aux oldstate state changes
                   xproject sxpr:details sxpr:modules
                   sx:saved-sheet undo-open preview sx:breaks sx:auto data recs panel pos i row draw oldcmd maxi sym probs xrow ridx pick dkeys ndel oldanno sx:retained)
   (defun *error* (msg)
