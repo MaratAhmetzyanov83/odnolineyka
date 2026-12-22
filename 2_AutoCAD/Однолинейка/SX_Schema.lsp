@@ -1,5 +1,5 @@
 ﻿;;; ============================================================================
-;;;  SX_Schema.lsp  v3.38 —  однолинейная схема из Excel на ВАШИХ блоках
+;;;  SX_Schema.lsp  v3.39 —  однолинейная схема из Excel на ВАШИХ блоках
 ;;;
 ;;;  Команды:
 ;;;    SXDRAW    — окно: файл Excel, лист «Однолинейка», щит, точка вставки,
@@ -35,7 +35,7 @@
 ;;; ============================================================================
 
 (vl-load-com)
-(setq sx:ver "v3.38")
+(setq sx:ver "v3.39")
 
 
 ;;; ---------------------------------------------------------------- настройки
@@ -228,6 +228,9 @@
         (if (and prev (or (sx:box-k-p d) (sx:is1 d sx:cJoin) (= (sx:s (sx:c d sx:cChT)) "=")))
           (setq hard (cons (list "XT" prev i) hard)))
         (if (sx:content-p d) (setq prev i)))))
+  (foreach nd sxpr:details
+    (if (= (cadr nd) "KNX")
+      (setq hard (cons (list "KNX" (1- (car nd)) (+ (car nd) (sxpr:size nd) -2)) hard))))
   (setq spans (append hard (vl-remove-if '(lambda (a) (>= (- (caddr a) (cadr a)) *sx-sheet*)) soft)))
   (while (<= (setq limit (+ start *sx-sheet*)) maxpos)
     (setq end (sx:page-cut start limit spans))
@@ -1118,10 +1121,235 @@
             (bAtt "CAB1" -2.6 90.0 2.5 "M" hp nil) (bAtt "CAB2" 2.6 90.0 2.5 "M" hp nil))) force)
   (princ))
 
-(defun c:SXBLOCKS ()
+;;; ЩР01, 02.2, 15.12.2026. Корпуса и клеммы по СИАЙ (5ECDB), БП111
+;;; (5ECFC), MS48.1-1 (7FC69), далишка (5F041), Линейник (FA84B).
+;;; Начало блока — середина нижней грани. Верхний ряд на y=17.05.
+(defun sxk:types () '("DC" "Power" "Logic" "Input" "Dali" "Coupler"))
+(defun sxk:name (kind) (strcat "SX_KNX_" (strcase kind)))
+(defun sxk:att (tag x y h value color / a)
+  (setq a (bAtt tag x y h "M" 0.0 color))
+  (subst (cons 1 value) (assoc 1 a) a))
+(defun sxk:port (x upper tag caption bus / y edge end sign)
+  (setq sign (if upper 1.0 -1.0) y (if upper 12.19 -1.79)
+        edge (if upper 10.0 0.0) end (if upper 17.05 -6.65))
+  (list (bL x edge x (- y sign)) (bC x y 1.0)
+        (bL (- x 1.10) (- y 0.56) (+ x 1.10) (+ y 0.56))
+        (if bus (bLc x (+ y sign) x end 1) (bL x (+ y sign) x end))
+        (sxk:att tag (+ x 5.3) y 2.0 caption nil)))
+(defun sxk:body (width / half)
+  (setq half (/ width 2.0))
+  (append (bR (- half) 0.0 half 10.0)
+          (list (sxk:att "POS" 0 7.0 2.5 "" 1)
+                (sxk:att "MODEL" 0 3.0 2.5 "" 1))))
+(defun sxk:geometry (kind)
+  (cond
+    ((= kind "DC")
+     (list (bCc 0 7.5 2.5 1) (bCc 0 3.75 2.5 1) (bLc 0 1.25 0 0 1)
+           (sxk:att "POS" -9.0 8.0 2.5 "" nil) (sxk:att "RATING" -9.0 4.0 2.5 "" nil)
+           (sxk:att "MODEL" -3.0 -7.5 2.5 "" nil)))
+    ((= kind "Power")
+     (append (sxk:body 32.0) (sxk:port -12.0 T "POWER" "L/N" nil)
+             (sxk:port 4.0 T "BUS" "KNX" T)
+             (list (sxk:att "LINE" -7.5 -3.2 2.5 "" nil)
+                   (sxk:att "RATING" 7.5 -3.2 2.5 "" nil))))
+    ((= kind "Logic")
+     (append (sxk:body 28.62) (sxk:port -11.0 T "POWER" "" nil)
+             (sxk:port 2.81 T "BUS" "KNX" T) (sxk:port -5.0 nil "NETWORK" "LAN" nil)))
+    ((= kind "Input")
+     (append (sxk:body 20.0) (sxk:port -5.0 T "BUS" "KNX" T)))
+    ((= kind "Dali")
+     (append (sxk:body 24.0) (sxk:port -9.0 T "POWER" "L/N" nil)
+             (sxk:port 2.0 T "BUS" "KNX" T)
+             (sxk:port -9.0 nil "DA_PLUS" "DA+" nil)
+             (sxk:port 2.0 nil "DA_MINUS" "DA-" nil)))
+    ((= kind "Coupler")
+     (append (bR -4.25 0 4.25 16.0)
+       (list (bLc 0 16.0 0 17.05 1) (bLc 0 0 0 -6.65 1)
+             (bL -4.25 4 4.25 4) (bL -4.25 12 4.25 12)
+             (bL -3.6 9 -0.5 9) (bL -0.5 9 -2.05 7) (bL -2.05 7 -3.6 9)
+             (bL 0.5 7 3.6 7) (bL 3.6 7 2.05 9) (bL 2.05 9 0.5 7)
+             (sxk:att "POS" 0 19.7 2.5 "" 1) (sxk:att "MODEL" 9.0 -7.3 2.5 "" nil)
+             (sxk:att "MAIN" 0 14 2.0 "HL" nil) (sxk:att "SUB" 0 2 2.0 "UL" nil))))))
+(defun sxk:define (kind)
+  (if (member kind (sxk:types)) (sx:defblock (sxk:name kind) (sxk:geometry kind) nil)))
+(defun sxk:width (kind tag)
+  (cond ((= kind "DC") (if (= tag "MODEL") 21.0 10.5))
+        ((= kind "Coupler") (if (member tag '("MAIN" "SUB")) 7.0 13.0))
+        ((member tag '("POS" "MODEL")) (cond ((= kind "Power") 30.0) ((= kind "Logic") 26.0) ((= kind "Dali") 22.0) (t 18.0)))
+        ((member tag '("LINE" "RATING")) 14.0) (t 7.4)))
+(defun sxk:fit (txt h width / box)
+  (setq box (textbox (list '(0 . "TEXT") (cons 1 txt) (cons 7 sx:style) (cons 40 h))))
+  (if box (min 1.0 (/ width (max 0.1 (- (caadr box) (caar box))))) 1.0))
+;;; Обычная вставка AutoCAD с редактируемыми атрибутами. Схема SX
+;;; не владеет ручной вставкой и не удаляет её при повторном построении.
+(defun sxk:insert (kind pt values lay / name a ed tag txt h p)
+  (sxk:define kind)
+  (setq name (sxk:name kind))
+  (if (and (setq a (tblobjname "BLOCK" name))
+           (entmake (list '(0 . "INSERT") (cons 8 lay) (cons 2 name) '(66 . 1) (cons 10 pt))))
+    (progn
+      (while (and (setq a (entnext a)) (/= "ENDBLK" (cdr (assoc 0 (setq ed (entget a))))))
+        (if (= "ATTDEF" (cdr (assoc 0 ed)))
+          (progn
+            (setq tag (cdr (assoc 2 ed)) txt (cond ((cdr (assoc tag values))) (t (cdr (assoc 1 ed))))
+                  h (cdr (assoc 40 ed)) p (mapcar '+ pt (cdr (assoc 11 ed))))
+            (entmake (append
+              (list '(0 . "ATTRIB") (cons 8 lay) (cons 1 txt) (cons 2 tag)
+                    (cons 10 p) (cons 11 p) (cons 40 h) (assoc 7 ed)
+                    (cons 41 (sxk:fit txt h (sxk:width kind tag))) '(70 . 0) '(72 . 4) '(74 . 0))
+              (if (assoc 62 ed) (list (assoc 62 ed))))))))
+      (entmake '((0 . "SEQEND")))
+      (entlast))))
+(defun c:SXKNX (/ sx:style kind pt vals a tag val)
+  (setq sx:style (if (tblsearch "STYLE" *sx-style*) *sx-style* (getvar "TEXTSTYLE")))
+  (initget "DC Power Logic Input Dali Coupler")
+  (if (and (setq kind (getkword (strcat "\n" (sx:ru '(75 78 88 46 32 1041 1055 32 68 67 32 47 32 1041 1055 32 75 78 88 32 47 32 1082 1086 1085 1090 1088 1086 1083 1083 1077 1088 32 47 32 1074 1093 1086 1076 1099 32 47 32 1096 1083 1102 1079 32 68 65 76 73 32 47 32 1089 1086 1077 1076 1080 1085 1080 1090 1077 1083 1100)) " [DC/Power/Logic/Input/Dali/Coupler] ")))
+           (setq pt (getpoint (strcat "\n" (sx:ru '(1057 1077 1088 1077 1076 1080 1085 1072 32 1085 1080 1078 1085 1077 1081 32 1075 1088 1072 1085 1080 32 1082 1086 1088 1087 1091 1089 1072)) " "))))
+    (progn
+      (foreach a (sxk:geometry kind)
+        (if (= (cdr (assoc 0 a)) "ATTDEF")
+          (progn
+            (setq tag (cdr (assoc 2 a)))
+            (if (member tag '("POS" "MODEL" "LINE" "RATING" "POWER" "MAIN" "SUB"))
+              (progn
+                (setq val (getstring T (strcat "\n" tag " <" (cdr (assoc 1 a)) "> ")))
+                (if (/= val "") (setq vals (cons (cons tag val) vals))))))))
+      (sxk:insert kind (trans pt 1 0) vals (getvar "CLAYER"))))
+  (princ))
+
+;;; SX_KNX A:H. Каждая группа содержит один Feed и устройства в порядке на листе.
+;;; Тип, позиция, модель, источник, линия, параметр. Изделия не добавляем в СО.
+(defun sxk:span (kind)
+  (cdr (assoc kind '(("DC" . 24.0) ("Logic" . 34.0) ("Power" . 38.0)
+                     ("Input" . 24.0) ("Dali" . 28.0) ("Coupler" . 20.0)))))
+(defun sxk:slots (devices / width row)
+  (setq width 8.0)
+  (foreach row devices (setq width (+ width (sxk:span (car row)))))
+  (1+ (fix (/ (- width 0.001) *sx-step*))))
+(defun sxk:parse (rows / groups row pos kind data found keys result item devs feed line supplies
+                       tag src param prev key primary secondary)
+  (foreach row rows
+    (setq pos (sx:n (cadr row)) data (mapcar 'sx:clean (cddr row))
+          kind (vl-some '(lambda (a) (if (= (strcase a) (strcase (car data))) a))
+                        (cons "Feed" (sxk:types)))
+          tag (cadr data) key (strcat "SX_KNX/" (sx:s pos) "/" tag))
+    (cond
+      ((or (< pos 1) (> pos 1000000) (/= pos (fix pos)) (not kind)
+           (= tag "") (= (nth 2 data) "") (member (strcase tag) keys))
+       (sxpr:problem key (sx:ru '(1055 1088 1086 1074 1077 1088 1100 1090 1077 32 1084 1077 1089 1090 1086 44 32 1090 1080 1087 44 32 1084 1086 1076 1077 1083 1100 32 1080 32 1091 1085 1080 1082 1072 1083 1100 1085 1086 1089 1090 1100 32 1087 1086 1079 1080 1094 1080 1080 46))))
+      (t
+       (setq keys (cons (strcase tag) keys) pos (fix pos) found (assoc pos groups)
+             groups (cons (cons pos (cons (cons kind (cdr data)) (cdr found))) (vl-remove found groups))))))
+  (foreach item groups
+    (setq data (reverse (cdr item)) feed (car data) devs (cdr data)
+          key (strcat "SX_KNX/" (itoa (car item))) primary nil secondary nil supplies nil line nil)
+    (if (or (/= (car feed) "Feed") (not devs) (vl-some '(lambda (r) (= (car r) "Feed")) devs)
+            (not (wcmatch (strcase (cadr feed)) "QF#*")) (not (member (cadr (sx:qf-vals (cadr feed) (nth 2 feed))) '("1P" "2P" "3P" "4P"))))
+      (sxpr:problem key (sx:ru '(1053 1072 1095 1085 1080 1090 1077 32 1091 1079 1077 1083 32 1089 32 1086 1076 1085 1086 1075 1086 32 70 101 101 100 32 1080 32 1091 1082 1072 1078 1080 1090 1077 32 1072 1074 1090 1086 1084 1072 1090 32 81 70 46)))
+      (progn
+        (setq prev nil)
+        (foreach row devs
+          (setq kind (car row) tag (cadr row) src (nth 3 row) line (nth 4 row) param (nth 5 row)
+                key (strcat "SX_KNX/" (itoa (car item)) "/" tag))
+          (if (not (cond
+            ((member kind '("DC" "Power" "Dali")) (= src (cadr feed)))
+            ((= kind "Logic") (and prev (= (car prev) "DC") (= src (cadr prev))
+                (/= param "") (= param (nth 5 prev))))
+            (t (= src ""))))
+            (sxpr:problem key (sx:ru '(1055 1088 1086 1074 1077 1088 1100 1090 1077 32 1080 1089 1090 1086 1095 1085 1080 1082 46 32 1055 1077 1088 1077 1076 32 76 111 103 105 99 32 1085 1091 1078 1077 1085 32 1077 1075 1086 32 1041 1055 32 68 67 32 1089 32 1090 1077 1084 32 1078 1077 32 1085 1072 1087 1088 1103 1078 1077 1085 1080 1077 1084 46))))
+          (if (= kind "DC")
+            (if (or (/= line "") (= param "")) (sxpr:problem key (sx:ru '(1059 1082 1072 1078 1080 1090 1077 32 1085 1072 1087 1088 1103 1078 1077 1085 1080 1077 32 68 67 32 1074 32 72 32 1080 32 1086 1089 1090 1072 1074 1100 1090 1077 32 71 32 1087 1091 1089 1090 1086 1081 46))))
+            (progn
+              (if (not primary) (setq primary line))
+              (if (or (= line "") (/= line (if secondary secondary primary)))
+                (sxpr:problem key (sx:ru '(1055 1088 1086 1074 1077 1088 1100 1090 1077 32 1083 1080 1085 1080 1102 32 75 78 88 32 1080 32 1087 1086 1088 1103 1076 1086 1082 32 1091 1089 1090 1088 1086 1081 1089 1090 1074 32 1086 1090 1085 1086 1089 1080 1090 1077 1083 1100 1085 1086 32 67 111 117 112 108 101 114 46))))
+              (if (= kind "Power")
+                (progn
+                  (if (member line supplies) (sxpr:problem key (sx:ru '(1053 1072 32 1086 1076 1085 1086 1081 32 1083 1080 1085 1080 1080 32 1091 1082 1072 1079 1072 1085 1099 32 1076 1074 1072 32 1041 1055 32 75 78 88 46))))
+                  (setq supplies (cons line supplies))))
+              (if (= kind "Coupler")
+                (progn
+                  (if (or secondary (= param "") (= param primary)) (sxpr:problem key (sx:ru '(1053 1091 1078 1085 1099 32 1088 1072 1079 1085 1099 1077 32 1083 1080 1085 1080 1080 32 1074 32 71 32 1080 32 72 32 1080 32 1086 1076 1080 1085 32 1089 1086 1077 1076 1080 1085 1080 1090 1077 1083 1100 32 1085 1072 32 1075 1088 1091 1087 1087 1091 46))))
+                  (setq secondary param)))))
+          (setq prev row))
+        (if (or (not primary) (not (member primary supplies))
+                (and secondary (not (member secondary supplies))))
+          (sxpr:problem key (sx:ru '(1044 1083 1103 32 1082 1072 1078 1076 1086 1081 32 1083 1080 1085 1080 1080 32 1085 1091 1078 1077 1085 32 1089 1074 1086 1081 32 1041 1055 32 75 78 88 46))))
+        (setq result (cons (list (car item) "KNX" data (sxk:slots devs)) result)))))
+  (reverse result))
+(defun sxk:dc (x y row)
+  (sxk:insert "DC" (sx:pt x y)
+    (list (cons "POS" (cadr row)) (cons "MODEL" (nth 2 row)) (cons "RATING" (nth 5 row))) sx:BL))
+(defun sxk:bus (xs y label / a b x)
+  (setq a (apply 'min xs) b (apply 'max xs))
+  (if (> b a) (sx:line a y b y sx:KNX))
+  (foreach x xs (sx:dot x y sx:KNX))
+  (if (> (- b a) 14.0)
+    (sx:text-fit (+ a 1.0) (+ y 0.8) 2.2 label sx:KNX (min 15.0 (- b a 2.0)))))
+(defun sxk:out (x y)
+  (sx:line (- x 1.0) (+ y 1.5) x y sx:L)
+  (sx:line (+ x 1.0) (+ y 1.5) x y sx:L))
+(defun sxk:draw (axis data / feed rows cursor y ky ly x kind width row a b pos params label
+                        tap taps first second coupling main sub lastdc right hx start end)
+  (setq feed (car data) rows (cdr data) cursor (+ (- axis (/ *sx-step* 2.0)) 4.0)
+        y 140.0 ky (+ y 17.05) ly 166.0)
+  (foreach row rows
+    (setq kind (car row) width (sxk:span kind) x (+ cursor (/ width 2.0))
+          cursor (+ cursor width) pos (cadr row) label (nth 4 row)
+          params (list (cons "POS" pos) (cons "MODEL" (nth 2 row)))
+          tap nil hx nil)
+    (cond
+      ((= kind "DC")
+       (setq x (+ x 4.0) tap x lastdc x)
+       (sxk:dc x y row)
+       (sx:line x ky x (+ y 10.0) sx:L)
+       (sx:line x y x (- y 4.0) sx:L)
+       (sxk:out x (- y 4.0)))
+      ((= kind "Logic")
+       (setq hx (+ x 2.81) a (- x 11.0) b (+ lastdc 5.0)
+             params (cons (cons "POWER" (nth 5 row)) params))
+       (sx:dot lastdc (- y 1.5) sx:L)
+       (sx:line lastdc (- y 1.5) b (- y 1.5) sx:L)
+       (sx:line b (- y 1.5) b ky sx:L)
+       (sx:line b ky a ky sx:L))
+      ((= kind "Power")
+       (setq tap (- x 12.0) hx (+ x 4.0)
+             params (append params (list (cons "LINE" label) (cons "RATING" (nth 5 row))))))
+      ((= kind "Dali") (setq tap (- x 9.0) hx (+ x 2.0)))
+      ((= kind "Input") (setq hx (- x 5.0)))
+      ((= kind "Coupler") (setq hx x)))
+    (if tap
+      (progn
+        (setq taps (cons tap taps))
+        (sx:line tap ly tap ky sx:L)
+        (sx:dot tap ly sx:L)))
+    (if hx
+      (progn
+        (sxk:insert kind (sx:pt x y) params sx:BL)
+        (cond ((= kind "Logic") (sxk:out (- x 5.0) (- y 6.65)))
+              ((= kind "Dali") (sxk:out (- x 9.0) (- y 6.65)) (sxk:out (+ x 2.0) (- y 6.65))))
+        (if coupling (setq second (cons hx second)) (setq first (cons hx first) main label))
+        (if (= kind "Coupler") (setq coupling x sub (nth 5 row))))))
+  (setq start (apply 'min taps) end (apply 'max taps) a (nth (fix (/ (length taps) 2)) taps))
+  (sxpr:breaker a sx:vBusL ly (cadr feed) (nth 2 feed))
+  (if (< start end) (sx:line start ly end ly sx:L))
+  (sxk:bus first ky main)
+  (if coupling
+    (progn
+      (sx:arr (- coupling 7.0) ky 1 sx:KNX)
+      (setq right (+ cursor 1.0) b (- y 12.5))
+      (sx:line coupling (- y 6.65) coupling b sx:KNX)
+      (sx:line coupling b right b sx:KNX)
+      (sx:line right b right ky sx:KNX)
+      (sx:line (apply 'max second) ky right ky sx:KNX)
+      (sxk:bus second ky sub)
+      (sx:text-fit (+ coupling 2.0) (+ b 0.8) 2.2 sub sx:KNX (- right coupling 4.0)))))
+
+(defun c:SXBLOCKS (/ kind)
   (setq sx:doc (vla-get-activedocument (vlax-get-acad-object)))
   (setq sx:style (if (tblsearch "STYLE" *sx-style*) *sx-style* (getvar "TEXTSTYLE")))
   (sx:make-blocks T)
+  (foreach kind (sxk:types) (sxk:define kind))
   (princ (strcat "\n" (sx:ru '(1057 1083 1091 1078 1077 1073 1085 1099 1077 32 1073 1083 1086 1082 1080 32 83 88 95 42 32 1087 1077 1088 1077 1089 1086 1079 1076 1072 1085 1099 46))))
   (princ))
 
@@ -3850,8 +4078,9 @@
     (setq rows (cdr rows) r (1+ r)))
   (reverse result))
 (defun sxpr:width (code) (cond ((= code "KV") 2) ((= code "UPS") 6) ((= code "SPD") 3) (T 0)))
+(defun sxpr:size (item) (if (= "KNX" (cadr item)) (nth 3 item) (sxpr:width (cadr item))))
 (defun sxpr:at (i)
-  (vl-some '(lambda (a) (if (<= 0 (- (1+ i) (car a)) (1- (sxpr:width (cadr a)))) a)) sxpr:details))
+  (vl-some '(lambda (a) (if (<= 0 (- (1+ i) (car a)) (1- (sxpr:size a))) a)) sxpr:details))
 (defun sxpr:on-sheet (s)
   (vl-remove-if-not '(lambda (a) (= s (sx:sheet (1- (car a))))) sxpr:details))
 (defun sxpr:busy (d)
@@ -3872,7 +4101,7 @@
           (setq prev d)))))
   (foreach item sxpr:details
     (setq i (1- (car item)) first (assoc i recs))
-    (repeat (sxpr:width (cadr item))
+    (repeat (sxpr:size item)
       (setq d (assoc i recs) key (strcat (cadr item) "/" (itoa (1+ i))))
       (cond
         ((or (not d) (not first) (not (numberp (sx:xr d))) (not (numberp (sx:xr first)))
@@ -3896,9 +4125,12 @@
             (foreach ref (sx:node-chain (sx:node-of d))
               (setq spans (sx:span-add (strcat "N/" ref) (sx:i d) spans))))))
       (foreach item sxpr:details
-        (setq code (cadr item) vals (nth 2 item) i (1- (car item)) j (+ i -1 (sxpr:width code))
+        (setq code (cadr item) vals (nth 2 item) i (1- (car item)) j (+ i -1 (sxpr:size item))
               s (sx:sheet i) key (strcat code "/" (itoa (car item)))
               ds (vl-remove-if-not '(lambda (a) (= s (sx:sheet (sx:i a)))) draw))
+        (if (and (= code "KNX")
+                 (vl-some '(lambda (a) (= (strcase (sx:clean (sx:c a sx:cQFown))) (strcase (cadar vals)))) draw))
+          (sxpr:problem key "QF duplicate"))
         (if (/= s (sx:sheet j)) (sxpr:problem key (sx:ru '(1059 1079 1077 1083 32 1087 1077 1088 1077 1089 1077 1082 1072 1077 1090 32 1075 1088 1072 1085 1080 1094 1091 32 1083 1080 1089 1090 1072 46 32 1042 1099 1073 1077 1088 1080 1090 1077 32 1076 1088 1091 1075 1080 1077 32 1089 1074 1086 1073 1086 1076 1085 1099 1077 32 1084 1077 1089 1090 1072 46))))
         (if (vl-some '(lambda (span) (and (< (cadr span) i) (> (caddr span) j))) spans)
           (sxpr:problem key (sx:ru '(1052 1077 1089 1090 1072 32 1074 1085 1091 1090 1088 1080 32 1079 1072 1085 1103 1090 1086 1081 32 1075 1088 1091 1087 1087 1099 44 32 1084 1086 1076 1091 1083 1103 32 1080 1083 1080 32 1082 1072 1089 1082 1072 1076 1072 46))))
@@ -3927,6 +4159,7 @@
     (progn
       (setq vals (nth 2 item) off (- (1+ i) (car item)) code (cadr item))
       (cond
+        ((and (= code "KNX") (= off (fix (/ (sxpr:size item) 2)))) (list (cadar vals) "KNX"))
         ((= code "KV") (if (zerop off) (list (nth 3 vals) (sx:ru '(1042 1074 1086 1076 1085 1086 1081 32 1072 1074 1090 1086 1084 1072 1090))) (list (car vals) (sx:ru '(1056 1077 1083 1077 32 1085 1072 1087 1088 1103 1078 1077 1085 1080 1103)))))
         ((= code "UPS") (cond ((zerop off) (list (nth 8 vals) (sx:ru '(1055 1080 1090 1072 1085 1080 1077 32 1048 1041 1055))))
                               ((= off 4) (list (nth 9 vals) (sx:ru '(1042 1086 1079 1074 1088 1072 1090 32 1086 1090 32 1048 1041 1055))))
@@ -4132,7 +4365,8 @@
 
 (defun sxpr:one (item x panel / code vals)
   (setq code (cadr item) vals (caddr item))
-  (cond ((= code "KV") (sxpr:relay x vals))
+  (cond ((= code "KNX") (sxk:draw x vals))
+        ((= code "KV") (sxpr:relay x vals))
         ((= code "SPD") (sxpr:surge x vals))
         ((= code "UPS") (sxpr:ups x vals (* (1+ (sx:sheet (1- (car item)))) *sx-sheet* *sx-step*)))))
 
@@ -4281,7 +4515,7 @@
 (defun sx:restore-layout (tab)
   (if (and tab (/= tab (getvar "CTAB"))) (setvar "CTAB" tab)))
 (defun sx:main (upd / sx:ld-104 sx:ld-sources sx:coils sx:mk-order sx:kept-cols sx:ld-ps sx:ld-heads sx:ld-pages sx:ld-da sx:ref-profile sx:keep-keys sx:return-tab *error* sx:clear-panel sx:node-errors sx:node-groups sx:depth xnodes xaux sx:aux oldstate state changes
-                  xproject sxpr:details sxpr:modules
+                  xproject xknx sxk:item sxpr:details sxpr:modules
                   sx:saved-sheet undo-open preview sx:breaks sx:auto data recs panel pos i row draw oldcmd maxi sym probs xrow ridx pick dkeys ndel oldanno sx:retained)
   (defun *error* (msg)
     (if (and sx:doc undo-open) (vl-catch-all-apply 'vla-endundomark (list sx:doc)))
@@ -4356,7 +4590,7 @@
   (setq sx:P0 sx:inspt sx:R '(1.0 0.0) sx:D '(0.0 1.0) sx:ang 0.0)
   (sx:stg "read excel")
   (setq data (sx:read-data))
-  (setq xproject (sxpr:read panel data))
+  (setq xproject (sxpr:read panel data) xknx (sxk:parse (sx:panel-rows panel "SX_KNX")))
   (setq sx:wbsaved (sx:wb-saved) xnodes (sx:panel-rows panel (sx:ru '(1059 1079 1083 1099 95 1089 1093 1077 1084 1099)))
         xaux (sx:panel-rows panel (sx:ru '(1044 1086 1087 95 1082 1086 1085 1090 1072 1082 1090 1099))))
   (setq sx:summary (sx:read-summary panel))
@@ -4391,6 +4625,8 @@
   (if xnodes (sx:parse-nodes xnodes) (sx:nodes-read panel))
   (sx:aux-bind xaux recs)
   (sxpr:bind xproject recs)
+  (setq sxpr:details (append sxpr:details xknx))
+  (foreach sxk:item xknx (sx:announce (strcat "SX_KNX " (cadar (caddr sxk:item)) " / B " (itoa (car sxk:item)) "-" (itoa (+ (car sxk:item) (sxpr:size sxk:item) -1)))))
   (sxpr:check-slots recs)
   (setq recs (sx:node-bind recs)
         sx:breaks (if sx:auto (sx:page-plan recs))
@@ -4533,5 +4769,5 @@
   (sx:logdump)
   (if sx:batch (not sx:errs) (princ)))))
 
-(princ (strcat "\n[SX_Schema " sx:ver "] SXDRAW / SXUPDATE / SXUPDSEL / SXUPDSHEET / SXPREVIEW / SXCHANGES / SXPAGINATE / SXCLEAR"))
+(princ (strcat "\n[SX_Schema " sx:ver "] SXDRAW / SXUPDATE / SXUPDSEL / SXUPDSHEET / SXPREVIEW / SXCHANGES / SXPAGINATE / SXKNX / SXCLEAR"))
 (princ)
