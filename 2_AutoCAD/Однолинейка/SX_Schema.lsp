@@ -1,5 +1,5 @@
 ﻿;;; ============================================================================
-;;;  SX_Schema.lsp  v3.34 —  однолинейная схема из Excel на ВАШИХ блоках
+;;;  SX_Schema.lsp  v3.35 —  однолинейная схема из Excel на ВАШИХ блоках
 ;;;
 ;;;  Команды:
 ;;;    SXDRAW    — окно: файл Excel, лист «Однолинейка», щит, точка вставки,
@@ -35,7 +35,7 @@
 ;;; ============================================================================
 
 (vl-load-com)
-(setq sx:ver "v3.34")
+(setq sx:ver "v3.35")
 
 
 ;;; ---------------------------------------------------------------- настройки
@@ -763,11 +763,13 @@
     (list (bAtt "POS" -5.6 -4.6 2.5 "R" 0.0 nil) (bAtt "N" -5.6 -8.4 2.0 "R" 0.0 nil))))
 
     ;;; SMART-DALI DC outputs. The sheet and panel identifiers come from Excel.
+(defun sx:ld-104-model (d)
+  (wcmatch (strcase (sx:clean (sx:c d sx:cModel))) "SMART-DALI-104*,DALI-104,DALI-104-*"))
 (defun sx:ld-p (d)
   (and (sx:has d sx:cMod) (sx:c d sx:cCh)
-       (wcmatch (strcase (sx:s (sx:c d sx:cModel))) "SMART-DALI-104*,SMART-DALI2-301*")))
+       (or (sx:ld-104-model d) (wcmatch (strcase (sx:clean (sx:c d sx:cModel))) "SMART-DALI2-301*"))))
 (defun sx:ld-sheet (d) (sx:sheet (sx:i d)))
-(defun sx:ld-index (draw / r id groups found key ds item runs)
+(defun sx:ld-index (draw / r groups found key ds item runs eligible members q)
   (setq sx:ld-104 nil sx:ld-ps nil sx:ld-heads nil sx:ld-pages nil sx:ld-da nil)
   (foreach r draw
     (if (sx:da-ref r) (setq sx:ld-da (cons (sx:da-ref r) (vl-remove (sx:da-ref r) sx:ld-da))))
@@ -781,10 +783,26 @@
     (setq runs (sx:mod-runs (cdr item) draw))
     (foreach ds runs
       (setq sx:ld-heads (cons (sx:i (car ds)) sx:ld-heads))
-      ;; ЩБП11. Один БП и один цельный SMART-DALI-104 на отходящих линиях.
-      (if (and (null (cdr runs)) (sx:ld-inline-p (car ds))
-               (sx:ld-104-run ds draw))
-        (setq sx:ld-104 (append (mapcar 'sx:i ds) sx:ld-104)))))
+      ;; Сначала проверяем каждый корпус, затем всю группу питания.
+      (if (and (null (cdr runs)) (sx:ld-104-run ds draw))
+        (setq eligible (append (mapcar 'sx:i ds) eligible)))))
+  (foreach q draw
+    (if (and (member (sx:i q) eligible) (sx:ld-inline-p q))
+      (progn
+        (setq members (vl-remove-if-not
+          '(lambda (r) (and (equal (sx:c q sx:cQFown) (sx:c r sx:cGrp))
+                           (sx:c r sx:cCh) (/= "=" (sx:s (sx:c r sx:cChT))))) draw))
+        ;; Не смешиваем разные способы подключения на одной линии питания.
+        (if (and (member q members)
+                 (vl-every '(lambda (r)
+                   (and (member (sx:i r) eligible) (= (sx:ld-sheet q) (sx:ld-sheet r))
+                        (>= (sx:u r) (sx:u q))
+                        (or (= (sx:i r) (sx:i q))
+                            (and (not (sx:has r sx:cQFown))
+                                 (not (sx:has r sx:cDevC1))
+                                 (not (sx:has r (1+ sx:cDevC1)))
+                                 (not (sx:has r (+ sx:cDevC1 2))))))) members))
+          (setq sx:ld-104 (append (mapcar 'sx:i members) sx:ld-104))))))
   (foreach r draw
     (if (and (sx:has r sx:cQFown) (not (sx:is1 r sx:cXT)) (not (sx:c r sx:cCh))
              (= "MK" (sx:s (sx:c r sx:cDevC1))) (= "PS" (sx:s (sx:c r (1+ sx:cDevC1))))
@@ -805,7 +823,7 @@
   (setq head (car ds) prev 0 ok T)
   (foreach row ds
     (setq ch (sx:n (sx:c row sx:cCh)))
-    (if (not (and (wcmatch (strcase (sx:s (sx:c row sx:cModel))) "SMART-DALI-104*")
+    (if (not (and (sx:ld-104-model row)
                   (sx:is1 row sx:cXT) (> ch prev) (<= ch 4) (= ch (fix ch))
                   (or (> prev 0) (= ch 1))))
       (setq ok nil))
@@ -813,9 +831,25 @@
   (and ok (not (vl-some '(lambda (r)
     (and (sx:c r sx:cCh) (/= "=" (sx:s (sx:c r sx:cChT)))
          (not (member r ds))
-         (or (equal (sx:c head sx:cGrp) (sx:c r sx:cGrp))
-             (and (= (sx:ld-sheet head) (sx:ld-sheet r))
-                  (equal (sx:c head sx:cMod) (sx:c r sx:cMod)))))) draw))))
+         (= (sx:ld-sheet head) (sx:ld-sheet r))
+         (equal (sx:c head sx:cMod) (sx:c r sx:cMod)))) draw))))
+
+;;; Один выход БП. Подъём справа от БП, общая линия выше флажков DALI.
+(defun sx:ld-104-feed (u top heads / input tap riser bus end x)
+  (setq input (+ sx:vXTtop 23.89) end (apply 'max heads))
+  (sx:line u top u input sx:L)
+  (if (> end u)
+    (progn
+      (setq tap (/ (+ top input) 2.0) riser (+ u 6.0) bus (+ sx:vXTtop 44.0))
+      (sx:dot u tap sx:L)
+      (sx:line u tap riser tap sx:L)
+      (sx:line riser tap riser bus sx:L)
+      (sx:line riser bus end bus sx:L)
+      (foreach x heads
+        (if (> x u)
+          (progn
+            (if (< x end) (sx:dot x bus sx:L))
+            (sx:line x bus x input sx:L)))))))
 
 ;;; Геометрия FB764–FB779 из 02.9 ЩБП11. Начало блока на входе питания.
 (defun sx:ld-104-block (force / ents x k label box factor)
@@ -2706,7 +2740,7 @@
         (if (sx:kma-p q) (sx:draw-kma q))
         ;; входы каналов: перемычки IN-IN с фасками
         (if chU (cond
-          ((sx:ld-104-p q) (sx:line u (sx:qf-low u) u (+ sx:vXTtop 23.89) sx:L))
+          ((sx:ld-104-p q) (sx:ld-104-feed u (sx:qf-low u) chU))
           ((sx:ld-inline-p q) (sx:ld-inline-feed u (sx:qf-low u) chU))
           ((sx:ld-ps-p q) (sx:ld-supply u (sx:qf-low u) chU))
           (t (sx:chain (cons u chU) sx:vIN0 sx:L))))
