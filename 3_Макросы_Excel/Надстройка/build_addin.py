@@ -26,6 +26,7 @@ RIBBON = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
     <tabs>
       <tab id="sxTabOdn" label="Однолинейка">
         <group id="sxWork0" label="Проектирование">
+          <button id="sxAssignNew" label="Разнести новые линии по щитам" imageMso="TableInsert" onAction="SX_OnAction" supertip="После DLN_ADD перенести новые зелёные марки в свободные места разбивки. Для части линий выделите марки в столбце D исходных данных."/>
           <button id="sxRowNodes" label="Узлы в строках" size="large" imageMso="TableInsert" onAction="SX_OnAction" supertip="Перейти к полям узла на выбранной строке Однолинейки. Повторное нажатие возвращает к началу строки."/>
           <button id="sxStart" label="Начать работу" size="large" imageMso="Help" onAction="SX_OnAction" supertip="Порядок действий и переходы по листам"/>
           <button id="sxFollowLine" label="К линии" imageMso="HyperlinkInsert" onAction="SX_OnAction" supertip="Перейти из схемы к исходным данным этой линии и обратно"/>

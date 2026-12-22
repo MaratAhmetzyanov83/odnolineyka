@@ -65,7 +65,7 @@ Private Function ReadScheme(ByVal wb As Workbook) As Variant
     ReadScheme = a
 End Function
 
-Private Function ChoosePanel(ByVal wb As Workbook) As String
+Private Function ChoosePanel(ByVal wb As Workbook, Optional ByVal allowFirst As Boolean = False) As String
     Dim panels As Object, a As Variant, r As Long, p As String, hint As String, names As Variant
     Set panels = Dict()
     a = ReadScheme(wb)
@@ -73,6 +73,10 @@ Private Function ChoosePanel(ByVal wb As Workbook) As String
         p = Txt(a(r, 1))
         If Len(p) > 0 Then panels(p) = p
     Next r
+    If panels.Count = 0 And allowFirst Then
+        ChoosePanel = Trim$(InputBox("В разбивке пока нет щитов. Введите имя первого щита.", "Разнести новые линии"))
+        Exit Function
+    End If
     If panels.Count = 0 Then Fail "Сначала укажите щит в столбце F листа «Разбивка_по_щитам»."
     names = panels.Keys
     hint = names(0)
@@ -94,6 +98,208 @@ Private Function ChoosePanel(ByVal wb As Workbook) As String
     If p = "" Then Exit Function
     If Not panels.Exists(p) Then Fail "Щит «" & p & "» не найден в столбце A."
     ChoosePanel = panels(p)
+End Function
+
+Private Function LineKey(ByVal raw As Variant) As String
+    ' Те же похожие буквы, что в dl:norm. В H переносится исходное написание.
+    Dim key As String, i As Long
+    key = UCase$(Txt(raw))
+    For i = 1 To Len("АВЕКМНОРСТХУ")
+        key = Replace(key, Mid$("АВЕКМНОРСТХУ", i, 1), Mid$("ABEKMHOPCTXY", i, 1))
+    Next i
+    LineKey = key
+End Function
+
+Private Function NewMarks(ByVal src As Worksheet, ByVal dest As Worksheet, ByVal picked As Range) As Collection
+    Dim used As Object, counts As Object, marks As New Collection
+    Dim inputs As Variant, assigned As Variant, key As String, r As Long, cell As Range, eligible As Boolean
+    Set used = Dict()
+    Set counts = Dict()
+    inputs = src.Range("D1:D" & LASTROW).Value2
+    assigned = dest.Range("H1:H" & LASTROW).Value2
+    For r = 3 To LASTROW
+        key = LineKey(inputs(r, 1))
+        If key <> "" Then counts(key) = CLng(counts(key)) + 1
+        key = LineKey(assigned(r, 1))
+        If key <> "" Then used(key) = True
+    Next r
+    For r = 21 To LASTROW
+        key = LineKey(inputs(r, 1))
+        If key <> "" And Not used.Exists(key) Then
+            Set cell = src.Cells(r, 4)
+            eligible = True
+            If Not picked Is Nothing Then eligible = Not Intersect(picked, cell) Is Nothing And Not cell.EntireRow.Hidden
+            If eligible And cell.Interior.Color = RGB(198, 239, 206) Then
+                If counts(key) > 1 Then Fail "Повтор марки «" & inputs(r, 1) & "» в исходных данных, D" & r & "."
+                marks.Add CStr(inputs(r, 1))
+            End If
+        End If
+    Next r
+    Set NewMarks = marks
+End Function
+
+Private Function HasConstants(ByVal area As Range) As Boolean
+    Dim found As Range
+    On Error Resume Next
+    Set found = area.SpecialCells(xlCellTypeConstants)
+    On Error GoTo 0
+    HasConstants = Not found Is Nothing
+End Function
+
+Private Sub CheckPlaces(ByVal ws As Worksheet, ByVal panel As String, ByVal first As Long, ByVal qty As Long)
+    Dim sc As Worksheet, loads As Worksheet, r As Long, last As Long, f As Range, h As Range
+    Dim extended As Boolean, nextLoad As Long, lastLoad As Long, span As Long
+    Set sc = ws.Parent.Worksheets(SCHEME)
+    Set loads = ws.Parent.Worksheets("Нагрузка_щитов")
+    If first < 3 Or first > LASTROW - qty + 1 Then Fail "Нужны свободные места подряд в строках 3–1000."
+    last = first + qty - 1
+    For r = Application.Max(3, first - 5) To last
+        Select Case Txt(sc.Cells(r, 90).Value2)
+            Case "ИБП", "UPS": span = 6
+            Case "УЗИП", "SPD": span = 3
+            Case "Ввод KV", "KV": span = 2
+            Case Else: span = 0
+        End Select
+        If span > 0 And r + span > first Then Fail "Место занято узлом схемы из CL" & r & "."
+    Next r
+    For r = first To last
+        Set f = ws.Cells(r, 6)
+        Set h = ws.Cells(r, 8)
+        If h.EntireRow.Hidden Then Fail "Строка " & r & " скрыта. Проверьте диапазон в разбивке."
+        If h.MergeCells Or f.MergeCells Or Application.CountA(ws.Range("G" & r & ":H" & r)) > 0 Or _
+           Application.CountA(ws.Cells(r, 15)) > 0 Then Fail "Строка " & r & " в разбивке занята. Выберите другое место."
+        If Not IsEmpty(f.Value2) Or f.HasFormula Then
+            If Txt(f.Value2) <> panel Then Fail "F" & r & " занята. Выбран щит «" & panel & "»."
+        Else
+            extended = True
+            If ws.ProtectContents And f.Locked Then Fail "Защищена ячейка F" & r & "."
+        End If
+        If ws.ProtectContents And h.Locked Then Fail "Защищена ячейка H" & r & "."
+        If HasConstants(sc.Range("A" & r & ":CR" & r)) Or _
+           Application.CountA(sc.Range("D" & r & ":F" & r), sc.Range("I" & r & ":L" & r), sc.Cells(r, 14), sc.Cells(r, 25)) > 0 Then _
+            Fail "В строке " & r & " однолинейки уже есть ручные данные. Выберите другое место."
+    Next r
+    If extended And last < LASTROW Then
+        Dim names As Variant
+        names = ws.Range("F1:F" & LASTROW).Value2
+        For r = last + 1 To LASTROW
+            If Txt(names(r, 1)) = panel Then Fail "Изменятся номера мест щита ниже строки " & last & ". Выберите готовые места щита или его конец."
+        Next r
+    End If
+    ' Нагрузка_щитов собирает H без пропусков. Фаза в E и ручные значения привязаны к строке.
+    Dim lines As Variant
+    lines = ws.Range("H1:H" & LASTROW).Value2
+    nextLoad = 3
+    lastLoad = 2 + qty
+    For r = 3 To LASTROW
+        If Txt(lines(r, 1)) <> "" Then
+            lastLoad = lastLoad + 1
+            If r < first Then nextLoad = nextLoad + 1
+        End If
+    Next r
+    If HasConstants(loads.Range("A" & nextLoad & ":L" & lastLoad)) Or _
+       Application.CountA(loads.Range("E" & nextLoad & ":E" & lastLoad)) > 0 Then _
+        Fail "На листе «Нагрузка_щитов» есть ручные назначения в строках " & nextLoad & "–" & lastLoad & ". Выберите место после этих линий."
+End Sub
+
+Public Sub SX_AssignNewLines()
+    Dim picked As Range, wb As Workbook, n As Long
+    Set wb = ActiveWorkbook
+    If wb Is Nothing Then Exit Sub
+    If ActiveSheet.Name = SOURCE And TypeName(Selection) = "Range" Then
+        If Selection.Columns.Count = 1 And Selection.Column = 4 Then Set picked = Selection
+    End If
+    n = SX_PlaceNewLines(wb, "", 0, picked)
+End Sub
+
+Public Function SX_PlaceNewLines(ByVal wb As Workbook, ByVal panel As String, ByVal first As Long, Optional ByVal picked As Range) As Long
+    Dim src As Worksheet, ws As Worksheet, marks As Collection, filled As New Collection, cell As Range
+    Dim r As Long, i As Long, hint As Long, preview As String, msg As String, target As Range
+    Dim vals() As Variant, events As Boolean, writing As Boolean, startedH As Boolean, calc As Long
+    On Error GoTo problem
+    Set src = wb.Worksheets(SOURCE)
+    Set ws = wb.Worksheets(DISTR)
+    If wb.ReadOnly Then Fail "Книга открыта только для чтения."
+    If Txt(src.Range("D2").Value2) <> "Номер линии" Or Txt(ws.Range("F2").Value2) <> "Щит" Or _
+       Txt(ws.Range("H2").Value2) <> "Номер линии" Then Fail "Проверьте заголовки разбивки и исходных данных v3.12."
+    If Not picked Is Nothing Then
+        If Not picked.Parent Is src Then Fail "Выберите марки в исходных данных этой книги."
+    End If
+    Set marks = NewMarks(src, ws, picked)
+    If marks.Count = 0 Then
+        msg = "Новых зелёных марок для переноса нет."
+        GoTo finished
+    End If
+    If panel = "" Then panel = ChoosePanel(wb, True)
+    If panel = "" Then Exit Function
+    If first = 0 Then
+        hint = Application.Max(3, ws.Cells(LASTROW + 1, 8).End(xlUp).Row + 1)
+        If ActiveSheet Is ws Then
+            If ActiveCell.Column = 8 And ActiveCell.Row >= 3 Then hint = ActiveCell.Row
+        End If
+        Application.Goto ws.Cells(Application.Min(hint, LASTROW), 8), True
+        On Error Resume Next
+        Set cell = Application.InputBox("Щит «" & panel & "». Линий к переносу: " & marks.Count & "." & vbCrLf & _
+            "Выберите первую свободную ячейку H в разбивке.", "Разнести новые линии", ActiveCell.Address, Type:=8)
+        On Error GoTo problem
+        If cell Is Nothing Then Exit Function
+        If Not cell.Parent Is ws Then Fail "Выберите место на листе «" & DISTR & "» этой книги."
+        If cell.CountLarge <> 1 Or cell.Column <> 8 Then Fail "Выберите одну ячейку в столбце H."
+        first = cell.Row
+    End If
+    CheckPlaces ws, panel, first, marks.Count
+    Set target = ws.Cells(first, 8).Resize(marks.Count)
+    For i = 1 To Application.Min(8, marks.Count)
+        preview = preview & vbCrLf & "H" & first + i - 1 & "   " & marks(i)
+    Next i
+    If marks.Count > 8 Then preview = preview & vbCrLf & "… ещё " & marks.Count - 8
+    msg = "Щит «" & panel & "», " & target.Address(False, False) & ". Линий: " & marks.Count & "."
+    If Not SX_Quiet Then
+        If MsgBox(msg & preview & vbCrLf & "Записать в разбивку?", vbYesNo + vbQuestion + vbDefaultButton2, "Разнести новые линии") <> vbYes Then Exit Function
+    End If
+    ReDim vals(1 To marks.Count, 1 To 1)
+    For i = 1 To marks.Count
+        vals(i, 1) = "'" & marks(i)
+    Next i
+    events = Application.EnableEvents
+    calc = Application.Calculation
+    Application.EnableEvents = False
+    writing = True
+    If marks.Count > 1 Then Application.Calculation = xlCalculationManual
+    For r = first To first + marks.Count - 1
+        Set cell = ws.Cells(r, 6)
+        If IsEmpty(cell.Value2) Then
+            filled.Add cell
+            cell.Value2 = "'" & panel
+        End If
+    Next r
+    startedH = True
+    target.Value2 = vals
+    For i = 1 To marks.Count
+        If StrComp(CStr(target.Cells(i).Value2), marks(i), vbBinaryCompare) <> 0 Then Fail "Excel изменил марку из строки " & first + i - 1 & "."
+    Next i
+    If Application.Calculation <> calc Then Application.Calculation = calc
+    Application.EnableEvents = events
+    writing = False
+    SX_PlaceNewLines = marks.Count
+    msg = "Записано. " & msg
+finished:
+    SX_LastMsg = msg
+    If Not SX_Quiet Then MsgBox msg, vbInformation, "Разнести новые линии"
+    Exit Function
+problem:
+    msg = Err.Description
+    If writing Then
+        On Error Resume Next
+        If startedH Then target.ClearContents
+        For Each cell In filled
+            cell.ClearContents
+        Next cell
+        If Application.Calculation <> calc Then Application.Calculation = calc
+        Application.EnableEvents = events
+    End If
+    SX_PlaceNewLines = -1
+    Warn msg
 End Function
 
 Public Sub SX_BalancePhases()
